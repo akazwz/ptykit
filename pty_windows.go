@@ -1,0 +1,440 @@
+//go:build amd64 || arm64
+
+package ptykit
+
+import (
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+	"unicode/utf16"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+// closeTimeout bounds how long close waits for killed processes to disappear.
+const closeTimeout = 5 * time.Second
+
+var procPeekNamedPipe = windows.NewLazySystemDLL("kernel32.dll").NewProc("PeekNamedPipe")
+
+type terminal struct {
+	api     *conptyAPI
+	in, out *os.File // overlapped pipes
+	job     windows.Handle
+	process windows.Handle
+	id      uint32
+
+	mu  sync.Mutex
+	hpc windows.Handle // 0 once closed
+
+	done    chan struct{} // closed once status and waitErr are set
+	status  ExitStatus
+	waitErr error
+
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func start(c Command) (_ *terminal, err error) {
+	// CreateProcess runs batch files through cmd.exe, whose parsing makes it
+	// impossible to quote arguments safely.
+	if c.CommandLine == "" {
+		switch strings.ToLower(filepath.Ext(strings.TrimRight(c.Path, ". "))) {
+		case ".bat", ".cmd":
+			return nil, &StartError{Stage: StageConfig, Path: c.Path,
+				Err: errors.New("batch files must be run through cmd.exe with CommandLine")}
+		}
+	}
+	if c.Cgroup != "" {
+		return nil, &StartError{Stage: StageConfig, Path: c.Cgroup, Err: errors.ErrUnsupported}
+	}
+	api, err := loadConPTY()
+	if err != nil {
+		return nil, &StartError{Stage: StageTerminal, Err: err}
+	}
+
+	t := &terminal{api: api, done: make(chan struct{})}
+	defer func() {
+		if err != nil {
+			t.release()
+		}
+	}()
+	terminalError := func(err error) (*terminal, error) {
+		return nil, &StartError{Stage: StageTerminal, Err: err}
+	}
+
+	var conIn, conOut windows.Handle
+	if t.in, conIn, err = newPipe(false); err != nil {
+		return terminalError(err)
+	}
+	defer windows.CloseHandle(conIn)
+	if t.out, conOut, err = newPipe(true); err != nil {
+		return terminalError(err)
+	}
+	defer windows.CloseHandle(conOut)
+	var hpc windows.Handle
+	if err := hresult(api.create.Call(packCoord(c.Size), uintptr(conIn), uintptr(conOut), 0,
+		uintptr(unsafe.Pointer(&hpc)))); err != nil {
+		return terminalError(err)
+	}
+	t.hpc = hpc
+
+	if t.job, err = newJob(); err != nil {
+		return terminalError(err)
+	}
+	if err := t.startProcess(c); err != nil {
+		return nil, &StartError{Stage: StageProcess, Path: c.Path, Err: err}
+	}
+	// Once the reference is released, the console host exits with its last
+	// client, which ends the output with io.EOF.
+	if err := hresult(api.release.Call(uintptr(t.hpc))); err != nil {
+		windows.TerminateJobObject(t.job, 1)
+		return terminalError(err)
+	}
+	go t.watch()
+	return t, nil
+}
+
+func (t *terminal) startProcess(c Command) error {
+	attrs, err := windows.NewProcThreadAttributeList(1)
+	if err != nil {
+		return err
+	}
+	defer attrs.Delete()
+	// The attribute value is the handle itself, not a pointer to it.
+	value := *(*unsafe.Pointer)(unsafe.Pointer(&t.hpc))
+	if err := attrs.Update(windows.PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, value, unsafe.Sizeof(t.hpc)); err != nil {
+		return err
+	}
+	var si windows.StartupInfoEx
+	si.Cb = uint32(unsafe.Sizeof(si))
+	// Without this, the program would get this process's standard handles if
+	// they are redirected, instead of the terminal.
+	si.Flags = windows.STARTF_USESTDHANDLES
+	si.ProcThreadAttributeList = attrs.List()
+
+	cmdline := c.CommandLine
+	if cmdline == "" {
+		cmdline = windows.ComposeCommandLine(c.Args)
+	}
+	path, err := windows.UTF16PtrFromString(c.Path)
+	if err != nil {
+		return err
+	}
+	line, err := windows.UTF16PtrFromString(cmdline)
+	if err != nil {
+		return err
+	}
+	var dir *uint16
+	if c.Dir != "" {
+		if dir, err = windows.UTF16PtrFromString(c.Dir); err != nil {
+			return err
+		}
+	}
+	env := envBlock(c.Env)
+
+	// The process starts suspended so that it is in the job before it can
+	// create any other.
+	var pi windows.ProcessInformation
+	if err := windows.CreateProcess(path, line, nil, nil, false,
+		windows.CREATE_SUSPENDED|windows.CREATE_UNICODE_ENVIRONMENT|windows.EXTENDED_STARTUPINFO_PRESENT,
+		&env[0], dir, &si.StartupInfo, &pi); err != nil {
+		return err
+	}
+	defer windows.CloseHandle(pi.Thread)
+	t.process, t.id = pi.Process, pi.ProcessId
+	err = windows.AssignProcessToJobObject(t.job, pi.Process)
+	if err == nil {
+		_, err = windows.ResumeThread(pi.Thread)
+	}
+	if err != nil {
+		windows.TerminateProcess(pi.Process, 1)
+	}
+	return err
+}
+
+// newPipe creates a pipe and returns this process's end, which supports
+// deadlines, and the console's end, which is synchronous. Windows has no
+// anonymous pipes that work this way, so it is a named pipe that only this user
+// can open, and whose only instance is already connected.
+func newPipe(inbound bool) (*os.File, windows.Handle, error) {
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return nil, 0, err
+	}
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;;GA;;;" + user.User.Sid.String() + ")")
+	if err != nil {
+		return nil, 0, err
+	}
+	sa := &windows.SecurityAttributes{SecurityDescriptor: sd}
+	sa.Length = uint32(unsafe.Sizeof(*sa))
+	name, err := windows.UTF16PtrFromString(`\\.\pipe\LOCAL\ptykit-` + rand.Text())
+	if err != nil {
+		return nil, 0, err
+	}
+	mode, access := uint32(windows.PIPE_ACCESS_OUTBOUND), uint32(windows.GENERIC_READ)
+	if inbound {
+		mode, access = windows.PIPE_ACCESS_INBOUND, windows.GENERIC_WRITE
+	}
+	const bufSize = 64 << 10
+	server, err := windows.CreateNamedPipe(name,
+		mode|windows.FILE_FLAG_OVERLAPPED|windows.FILE_FLAG_FIRST_PIPE_INSTANCE,
+		windows.PIPE_TYPE_BYTE|windows.PIPE_REJECT_REMOTE_CLIENTS, 1, bufSize, bufSize, 0, sa)
+	if err != nil {
+		return nil, 0, fmt.Errorf("create pipe: %w", err)
+	}
+	client, err := windows.CreateFile(name, access, 0, nil, windows.OPEN_EXISTING, 0, 0)
+	if err != nil {
+		windows.CloseHandle(server)
+		return nil, 0, fmt.Errorf("open pipe: %w", err)
+	}
+	return os.NewFile(uintptr(server), "conpty"), client, nil
+}
+
+func newJob() (windows.Handle, error) {
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		return 0, err
+	}
+	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
+		windows.CloseHandle(job)
+		return 0, err
+	}
+	return job, nil
+}
+
+// envBlock encodes an environment for CreateProcess. Many programs fail
+// without SystemRoot, so it is added if missing.
+func envBlock(env []string) []uint16 {
+	if root, ok := os.LookupEnv("SystemRoot"); ok {
+		env = append([]string{"SystemRoot=" + root}, env...)
+	}
+	var b []uint16
+	for _, kv := range dedupEnv(env, true) {
+		b = append(b, utf16.Encode([]rune(kv))...)
+		b = append(b, 0)
+	}
+	if len(b) == 0 {
+		b = append(b, 0)
+	}
+	return append(b, 0)
+}
+
+// packCoord encodes a size as a COORD passed by value.
+func packCoord(s Size) uintptr { return uintptr(s.Cols) | uintptr(s.Rows)<<16 }
+
+// hresult converts the results of a call that returns an HRESULT.
+func hresult(r, _ uintptr, _ error) error {
+	if hr := int32(r); hr < 0 {
+		if uint32(hr)&0xffff0000 == 0x80070000 { // HRESULT_FROM_WIN32
+			return syscall.Errno(uint32(hr) & 0xffff)
+		}
+		return syscall.Errno(uint32(hr))
+	}
+	return nil
+}
+
+func (t *terminal) watch() {
+	defer close(t.done)
+	if _, err := windows.WaitForSingleObject(t.process, windows.INFINITE); err != nil {
+		t.waitErr = fmt.Errorf("ptykit: wait: %w", err)
+		return
+	}
+	var code uint32
+	if err := windows.GetExitCodeProcess(t.process, &code); err != nil {
+		t.waitErr = fmt.Errorf("ptykit: wait: %w", err)
+		return
+	}
+	t.status = ExitStatus{Code: int(code)}
+}
+
+func (t *terminal) pid() int { return int(t.id) }
+
+func (t *terminal) read(p []byte) (int, error) {
+	n, err := t.out.Read(p)
+	if errors.Is(err, windows.ERROR_BROKEN_PIPE) {
+		err = io.EOF
+	}
+	return n, err
+}
+
+func (t *terminal) write(p []byte) (int, error) { return t.in.Write(p) }
+
+func (t *terminal) setReadDeadline(d time.Time) error  { return t.out.SetReadDeadline(d) }
+func (t *terminal) setWriteDeadline(d time.Time) error { return t.in.SetWriteDeadline(d) }
+
+func (t *terminal) readAvailable(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	rc, err := t.out.SyscallConn()
+	if err != nil {
+		return 0, err
+	}
+	var avail uint32
+	var perr error
+	if rc.Control(func(fd uintptr) {
+		r, _, e := procPeekNamedPipe.Call(fd, 0, 0, 0, uintptr(unsafe.Pointer(&avail)), 0)
+		if r == 0 {
+			perr = e
+		}
+	}) != nil {
+		return 0, os.ErrClosed // the only way Control fails
+	}
+	if perr != nil {
+		if errors.Is(perr, windows.ERROR_BROKEN_PIPE) {
+			return 0, io.EOF
+		}
+		return 0, &os.PathError{Op: "read", Path: t.out.Name(), Err: perr}
+	}
+	if avail == 0 {
+		return 0, nil
+	}
+	if int(avail) < len(p) {
+		p = p[:avail]
+	}
+	// The buffer is allocated here, so avoid a huge one.
+	p = p[:min(len(p), 64<<10)]
+	var n int
+	var rerr error
+	if rc.Control(func(fd uintptr) { n, rerr = readOverlapped(windows.Handle(fd), p) }) != nil {
+		return 0, os.ErrClosed
+	}
+	return n, rerr
+}
+
+// readOverlapped reads data that is already in the pipe, ignoring deadlines. If
+// another reader took the data first, it returns 0.
+func readOverlapped(h windows.Handle, p []byte) (int, error) {
+	ev, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer windows.CloseHandle(ev)
+	// The system may write to these until the operation ends, so they must not
+	// be on the stack, which can move.
+	buf := make([]byte, len(p))
+	o := new(windows.Overlapped)
+	var pin runtime.Pinner
+	defer pin.Unpin()
+	pin.Pin(&buf[0])
+	pin.Pin(o)
+	// Setting the low bit keeps the completion off the runtime's port, which
+	// did not start this operation.
+	o.HEvent = ev | 1
+	var n uint32
+	err = windows.ReadFile(h, buf, nil, o)
+	if err == nil || err == windows.ERROR_IO_PENDING {
+		err = windows.GetOverlappedResult(h, o, &n, false)
+		if err == windows.ERROR_IO_INCOMPLETE {
+			windows.CancelIoEx(h, o)
+			err = windows.GetOverlappedResult(h, o, &n, true)
+		}
+	}
+	switch err {
+	case nil:
+		return copy(p, buf[:n]), nil
+	case windows.ERROR_OPERATION_ABORTED:
+		return 0, nil
+	case windows.ERROR_BROKEN_PIPE:
+		return 0, io.EOF
+	}
+	return 0, &os.PathError{Op: "read", Path: "conpty", Err: err}
+}
+
+func (t *terminal) resize(s Size) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.hpc == 0 {
+		return os.ErrClosed
+	}
+	return hresult(t.api.resize.Call(uintptr(t.hpc), packCoord(s)))
+}
+
+func (t *terminal) close() error {
+	t.closeOnce.Do(func() { t.closeErr = t.doClose() })
+	return t.closeErr
+}
+
+func (t *terminal) doClose() error {
+	killErr := windows.TerminateJobObject(t.job, 1)
+	// The pipes go before the pseudo-console. A console host that is blocked
+	// writing output fails at once, so closing it cannot wait on us.
+	t.in.Close()
+	t.out.Close()
+	t.closeConsole()
+
+	deadline := time.Now().Add(closeTimeout)
+	left := 1
+	for pause := time.Millisecond; ; pause = min(pause*2, 50*time.Millisecond) {
+		n, err := activeProcesses(t.job)
+		if err == nil {
+			left = n
+		}
+		if left == 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(pause)
+	}
+	if left > 0 {
+		// Leave the handles to the process: watch is still using one.
+		return errors.Join(ErrProcessesRemain, killErr)
+	}
+	<-t.done
+	t.release()
+	return nil
+}
+
+func (t *terminal) closeConsole() {
+	t.mu.Lock()
+	hpc := t.hpc
+	t.hpc = 0
+	t.mu.Unlock()
+	if hpc != 0 {
+		t.api.close.Call(uintptr(hpc))
+	}
+}
+
+// release frees whatever has been opened.
+func (t *terminal) release() {
+	if t.in != nil {
+		t.in.Close()
+	}
+	if t.out != nil {
+		t.out.Close()
+	}
+	t.closeConsole()
+	if t.process != 0 {
+		windows.CloseHandle(t.process)
+		t.process = 0
+	}
+	if t.job != 0 {
+		windows.CloseHandle(t.job)
+		t.job = 0
+	}
+}
+
+// activeProcesses returns the number of live processes in a job.
+func activeProcesses(job windows.Handle) (int, error) {
+	// JOBOBJECT_BASIC_ACCOUNTING_INFORMATION
+	var info struct {
+		totalUserTime, totalKernelTime           int64
+		thisPeriodUserTime, thisPeriodKernelTime int64
+		totalPageFaultCount, totalProcesses      uint32
+		activeProcesses, totalTerminated         uint32
+	}
+	err := windows.QueryInformationJobObject(job, windows.JobObjectBasicAccountingInformation,
+		uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)), nil)
+	return int(info.activeProcesses), err
+}

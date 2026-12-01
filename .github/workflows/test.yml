@@ -1,0 +1,67 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, race: true }
+          - { os: ubuntu-24.04-arm, race: true }
+          - { os: macos-latest, race: true }
+          - { os: windows-2022, race: true }
+          - { os: windows-latest, race: true }
+          - { os: windows-11-arm, race: false } # no race detector
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test -count=3 -timeout 5m ./...
+        env:
+          CGO_ENABLED: "0"
+      - if: matrix.race
+        run: go test -race -count=2 -timeout 5m ./...
+      - name: Test cgroups
+        if: runner.os == 'Linux'
+        run: |
+          go test -c -o ptykit.test .
+          sudo mkdir /sys/fs/cgroup/ptykit-ci
+          sudo PTYKIT_TEST_CGROUP=/sys/fs/cgroup/ptykit-ci ./ptykit.test -test.run '^TestCgroup$' -test.v | tee cgroup.log
+          grep -q -- '--- PASS: TestCgroup' cgroup.log
+
+  cross:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Build and vet every target without cgo
+        run: |
+          for t in darwin/amd64 darwin/arm64 linux/amd64 linux/arm64 linux/386 windows/amd64 windows/arm64; do
+            echo "$t"
+            CGO_ENABLED=0 GOOS=${t%/*} GOARCH=${t#*/} go vet ./...
+          done
+      - name: ConPTY is in Windows builds only
+        run: |
+          test "$(GOOS=windows go list -f '{{len .EmbedFiles}}' .)" = 3
+          for os in linux darwin; do test "$(GOOS=$os go list -f '{{len .EmbedFiles}}' .)" = 0; done
+      - name: Formatting
+        run: test -z "$(gofmt -l .)"
