@@ -3,8 +3,6 @@
 A pure Go library that starts programs attached to a pseudo-terminal on macOS,
 Linux, and Windows.
 
-**Status: tested on macOS. Not yet run on Linux or Windows.**
-
 ## Scope
 
 - Open a terminal and start a program in it
