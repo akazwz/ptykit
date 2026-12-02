@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -116,7 +117,14 @@ func TestBatchFile(t *testing.T) {
 
 func TestPowerShell(t *testing.T) {
 	ps := filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-	term := mustStart(t, Command{Path: ps, Args: []string{ps, "-NoProfile", "-Command", "Write-Output ('a'+'b'); exit 7"}})
+	// Without PSModulePath, Windows PowerShell uses its own default. Values
+	// set elsewhere can slow it down a lot: on GitHub's Windows arm64 runners
+	// the machine value lists the Az modules first, and startup takes 22 s
+	// instead of 0.3 s.
+	env := slices.DeleteFunc(os.Environ(), func(kv string) bool {
+		return len(kv) >= len("PSModulePath=") && strings.EqualFold(kv[:len("PSModulePath=")], "PSModulePath=")
+	})
+	term := mustStart(t, Command{Path: ps, Args: []string{ps, "-NoProfile", "-Command", "Write-Output ('a'+'b'); exit 7"}, Env: env})
 	if out := readAll(t, term); !strings.Contains(out, "ab") {
 		t.Errorf("output %q", out)
 	}
