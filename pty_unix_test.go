@@ -45,11 +45,11 @@ func platformHelper(mode string, args []string) bool {
 		sid, _ := unix.Getsid(0)
 		fg, err := unix.IoctlGetInt(0, unix.TIOCGPGRP)
 		_, openErr := os.OpenFile("/dev/tty", os.O_RDWR, 0)
-		fds, _ := os.ReadDir("/dev/fd")
+		fds, _ := readFDNames()
 		fmt.Printf("ids<%v %v %v %v>", sid == os.Getpid(), fg == unix.Getpgrp(), err, openErr)
 		extra := 0
 		for _, f := range fds {
-			if n, err := strconv.Atoi(f.Name()); err == nil && n > 2 {
+			if n, err := strconv.Atoi(f); err == nil && n > 2 {
 				var st unix.Stat_t
 				if unix.Fstat(n, &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFCHR {
 					extra++
@@ -70,9 +70,18 @@ func sh(t *testing.T, script string) Command {
 
 func processAlive(pid int) bool { return unix.Kill(pid, 0) == nil }
 
+func readFDNames() ([]string, error) {
+	d, err := os.Open("/dev/fd")
+	if err != nil {
+		return nil, err
+	}
+	defer d.Close()
+	return d.Readdirnames(-1)
+}
+
 func openHandles(t *testing.T) int {
 	t.Helper()
-	d, err := os.ReadDir("/dev/fd")
+	d, err := readFDNames()
 	if err != nil {
 		t.Fatal(err)
 	}
