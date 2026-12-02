@@ -208,6 +208,34 @@ func TestArgsDirEnv(t *testing.T) {
 	}
 }
 
+func TestRelativePathAndDefaultArgs(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, err := filepath.Rel(wd, exe)
+	if err != nil {
+		t.Skip(err) // e.g. different drives on Windows
+	}
+	dir := filepath.Join(t.TempDir(), "other")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	c := Command{
+		Path: rel,
+		Dir:  dir,
+		Env:  append(os.Environ(), helperEnv+"=args"),
+	}
+	out := readAll(t, mustStart(t, c))
+	if !strings.Contains(out, "dir<other>") {
+		t.Errorf("output %q", out)
+	}
+}
+
 func TestExitCode(t *testing.T) {
 	for _, code := range []int{0, 1, 42, 255} {
 		term := mustStart(t, helperCommand(t, "exit", strconv.Itoa(code)))
@@ -358,10 +386,19 @@ func TestUseAfterClose(t *testing.T) {
 	}
 	b := make([]byte, 1)
 	_, rerr := term.Read(b)
+	_, rnerr := term.Read(nil)
 	_, aerr := term.ReadAvailable(b)
+	_, anerr := term.ReadAvailable(nil)
 	_, werr := term.Write(b)
 	for what, err := range map[string]error{
-		"Read": rerr, "ReadAvailable": aerr, "Write": werr, "Resize": term.Resize(DefaultSize),
+		"Read":             rerr,
+		"Read(nil)":        rnerr,
+		"ReadAvailable":    aerr,
+		"ReadAvailable(0)": anerr,
+		"Write":            werr,
+		"SetReadDeadline":  term.SetReadDeadline(time.Now()),
+		"SetWriteDeadline": term.SetWriteDeadline(time.Now()),
+		"Resize":           term.Resize(DefaultSize),
 	} {
 		if !errors.Is(err, os.ErrClosed) {
 			t.Errorf("%s = %v, want os.ErrClosed", what, err)
@@ -401,31 +438,37 @@ func waitDead(t *testing.T, pid int) {
 }
 
 func TestConcurrentUse(t *testing.T) {
-	for range 5 {
-		term := mustStart(t, helperCommand(t, "flood"))
-		var wg sync.WaitGroup
-		run := func(f func() error) {
-			wg.Go(func() {
-				for f() == nil {
-				}
-			})
-		}
-		buf := make([]byte, 4096)
-		run(func() error { _, err := term.Read(buf); return err })
-		run(func() error { _, err := term.Write([]byte("x")); return err })
-		run(func() error { return term.Resize(Size{Cols: 100, Rows: 30}) })
-		run(func() error { return term.Resize(Size{Cols: 80, Rows: 24}) })
-		run(func() error { return term.SetReadDeadline(time.Now().Add(time.Minute)) })
-		wg.Go(func() { term.Wait() })
-		time.Sleep(50 * time.Millisecond)
+	for _, useAvailable := range []bool{false, true} {
 		for range 3 {
-			wg.Go(func() {
-				if err := term.Close(); err != nil {
-					t.Error(err)
-				}
-			})
+			term := mustStart(t, helperCommand(t, "flood"))
+			var wg sync.WaitGroup
+			run := func(f func() error) {
+				wg.Go(func() {
+					for f() == nil {
+					}
+				})
+			}
+			buf := make([]byte, 4096)
+			if useAvailable {
+				run(func() error { _, err := term.ReadAvailable(buf); return err })
+			} else {
+				run(func() error { _, err := term.Read(buf); return err })
+			}
+			run(func() error { _, err := term.Write([]byte("x")); return err })
+			run(func() error { return term.Resize(Size{Cols: 100, Rows: 30}) })
+			run(func() error { return term.Resize(Size{Cols: 80, Rows: 24}) })
+			run(func() error { return term.SetReadDeadline(time.Now().Add(time.Minute)) })
+			wg.Go(func() { term.Wait() })
+			time.Sleep(50 * time.Millisecond)
+			for range 3 {
+				wg.Go(func() {
+					if err := term.Close(); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+			within(t, 20*time.Second, "stopping", wg.Wait)
 		}
-		within(t, 20*time.Second, "stopping", wg.Wait)
 	}
 }
 

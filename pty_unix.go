@@ -141,10 +141,10 @@ func (t *terminal) setReadDeadline(d time.Time) error  { return t.master.SetRead
 func (t *terminal) setWriteDeadline(d time.Time) error { return t.master.SetWriteDeadline(d) }
 
 func (t *terminal) readAvailable(p []byte) (n int, err error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
 	cerr := t.control(func(fd int) error {
+		if len(p) == 0 {
+			return nil
+		}
 		for {
 			n, err = unix.Read(fd, p)
 			if err != unix.EINTR {
@@ -225,15 +225,18 @@ func (t *terminal) doClose() error {
 		remaining, killErr = t.killAll(sid)
 	}
 	if !t.exited() {
-		// Reap it whenever it goes away.
-		go t.proc.Wait()
+		// Wait for watch to record the status before reaping the zombie.
+		go func() {
+			<-t.done
+			t.proc.Wait()
+		}()
 		t.cgroup.close()
-		return errors.Join(ErrProcessesRemain, killErr)
+		return errors.Join(ErrProcessesRemain, killErr, closeErr)
 	}
 	_, reapErr := t.proc.Wait()
 	t.cgroup.close()
 	if remaining > 0 || killErr != nil {
-		return errors.Join(ErrProcessesRemain, killErr)
+		return errors.Join(ErrProcessesRemain, killErr, closeErr, reapErr)
 	}
 	return errors.Join(closeErr, reapErr)
 }

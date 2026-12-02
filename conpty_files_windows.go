@@ -35,14 +35,28 @@ type conptyAPI struct {
 	create, resize, release, close *windows.Proc
 }
 
-// loadConPTY extracts and loads the bundled ConPTY once per process.
-var loadConPTY = sync.OnceValues(func() (*conptyAPI, error) {
+var (
+	conptyMu    sync.Mutex
+	conptyCache *conptyAPI
+	// lockedFiles keeps the files open. See loadConPTYFiles.
+	lockedFiles []*os.File
+)
+
+// loadConPTY extracts and loads the bundled ConPTY once per process. Transient
+// failures are not cached, so a later Start can retry.
+func loadConPTY() (*conptyAPI, error) {
+	conptyMu.Lock()
+	defer conptyMu.Unlock()
+	if conptyCache != nil {
+		return conptyCache, nil
+	}
 	api, err := loadConPTYFiles()
 	if err != nil {
 		return nil, fmt.Errorf("load bundled ConPTY: %w", err)
 	}
+	conptyCache = api
 	return api, nil
-})
+}
 
 func loadConPTYFiles() (*conptyAPI, error) {
 	base, err := windows.KnownFolderPath(windows.FOLDERID_LocalAppData, 0)
@@ -70,9 +84,19 @@ func loadConPTYFiles() (*conptyAPI, error) {
 		dll.Close()
 		return nil, err
 	}
-	lockedFiles = []*os.File{dll, exe}
+	var h windows.Handle
+	ok := false
+	defer func() {
+		if !ok {
+			if h != 0 {
+				windows.FreeLibrary(h)
+			}
+			exe.Close()
+			dll.Close()
+		}
+	}()
 
-	h, err := windows.LoadLibraryEx(dll.Name(), 0,
+	h, err = windows.LoadLibraryEx(dll.Name(), 0,
 		windows.LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|windows.LOAD_LIBRARY_SEARCH_SYSTEM32)
 	if err != nil {
 		return nil, err
@@ -92,11 +116,10 @@ func loadConPTYFiles() (*conptyAPI, error) {
 			return nil, err
 		}
 	}
+	lockedFiles = []*os.File{dll, exe}
+	ok = true
 	return &api, nil
 }
-
-// lockedFiles keeps the files open. See loadConPTYFiles.
-var lockedFiles []*os.File
 
 // nativeHost returns the console host for the machine, which can differ from
 // the architecture of this process.

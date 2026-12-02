@@ -67,6 +67,10 @@ func TestSize(t *testing.T) {
 	readUntil(t, term, "size<60 20>")
 }
 
+func TestDefaultSize(t *testing.T) {
+	readUntil(t, mustStart(t, helperCommand(t, "size")), "size<80 24>")
+}
+
 func TestUsesBundledHost(t *testing.T) {
 	term := mustStart(t, helperCommand(t, "sleep"))
 	readUntil(t, term, "ready")
@@ -90,11 +94,35 @@ func TestWriteBlocks(t *testing.T) {
 	term := mustStart(t, helperCommand(t, "flood"))
 	// Nobody reads output, so the console host eventually stops reading input.
 	data := bytes.Repeat([]byte("x"), 64<<20)
+	if err := term.SetWriteDeadline(time.Now().Add(300 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	n, err := term.Write(data)
+	if !errors.Is(err, os.ErrDeadlineExceeded) || n == len(data) {
+		t.Fatalf("Write = %d, %v; want a deadline error", n, err)
+	}
+	if err := term.SetWriteDeadline(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
 	errc := make(chan error, 1)
 	go func() { _, err := term.Write(data); errc <- err }()
 	time.Sleep(300 * time.Millisecond)
 	within(t, 10*time.Second, "Close", func() { term.Close() })
 	within(t, 5*time.Second, "Write", func() { <-errc })
+}
+
+func TestCgroupUnsupported(t *testing.T) {
+	c := helperCommand(t, "exit", "0")
+	c.Cgroup = t.TempDir()
+	term, err := Start(c)
+	if err == nil {
+		term.Close()
+		t.Fatal("no error")
+	}
+	var se *StartError
+	if !errors.As(err, &se) || se.Stage != StageConfig || !errors.Is(err, errors.ErrUnsupported) {
+		t.Errorf("error %v", err)
+	}
 }
 
 func TestBatchFile(t *testing.T) {

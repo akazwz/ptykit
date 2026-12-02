@@ -294,9 +294,6 @@ func (t *terminal) setReadDeadline(d time.Time) error  { return t.out.SetReadDea
 func (t *terminal) setWriteDeadline(d time.Time) error { return t.in.SetWriteDeadline(d) }
 
 func (t *terminal) readAvailable(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
 	rc, err := t.out.SyscallConn()
 	if err != nil {
 		return 0, err
@@ -304,12 +301,18 @@ func (t *terminal) readAvailable(p []byte) (int, error) {
 	var avail uint32
 	var perr error
 	if rc.Control(func(fd uintptr) {
+		if len(p) == 0 {
+			return
+		}
 		r, _, e := procPeekNamedPipe.Call(fd, 0, 0, 0, uintptr(unsafe.Pointer(&avail)), 0)
 		if r == 0 {
 			perr = e
 		}
 	}) != nil {
 		return 0, os.ErrClosed // the only way Control fails
+	}
+	if len(p) == 0 {
+		return 0, nil
 	}
 	if perr != nil {
 		if errors.Is(perr, windows.ERROR_BROKEN_PIPE) {
@@ -393,16 +396,20 @@ func (t *terminal) doClose() error {
 	killErr := windows.TerminateJobObject(t.job, 1)
 	// The pipes go before the pseudo-console. A console host that is blocked
 	// writing output fails at once, so closing it cannot wait on us.
-	t.in.Close()
-	t.out.Close()
+	inErr := t.in.Close()
+	outErr := t.out.Close()
 	t.closeConsole()
 
 	deadline := time.Now().Add(closeTimeout)
 	left := 1
+	var queryErr error
 	for pause := time.Millisecond; ; pause = min(pause*2, 50*time.Millisecond) {
 		n, err := activeProcesses(t.job)
 		if err == nil {
 			left = n
+			queryErr = nil
+		} else {
+			queryErr = err
 		}
 		if left == 0 || time.Now().After(deadline) {
 			break
@@ -410,12 +417,16 @@ func (t *terminal) doClose() error {
 		time.Sleep(pause)
 	}
 	if left > 0 {
-		// Leave the handles to the process: watch is still using one.
-		return errors.Join(ErrProcessesRemain, killErr)
+		// Leave the process handle open until watch finishes, then release both.
+		go func() {
+			<-t.done
+			t.release()
+		}()
+		return errors.Join(ErrProcessesRemain, killErr, queryErr, inErr, outErr)
 	}
 	<-t.done
 	t.release()
-	return nil
+	return errors.Join(killErr, inErr, outErr)
 }
 
 func (t *terminal) closeConsole() {

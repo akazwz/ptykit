@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -314,5 +315,8 @@ func TestCgroupInvalid(t *testing.T) {
 	var se *StartError
 	if !errors.As(err, &se) || se.Stage != StageConfig {
 		t.Errorf("error %v", err)
+	}
+	if runtime.GOOS == "darwin" && !errors.Is(err, errors.ErrUnsupported) {
+		t.Errorf("error %v, want ErrUnsupported", err)
 	}
 }

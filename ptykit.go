@@ -50,6 +50,7 @@ type Command struct {
 
 	// Env is the environment as "key=value" strings. If nil, the environment
 	// of the current process is used. The last value of a repeated key wins.
+	// On Windows, SystemRoot is added from the current process if missing.
 	Env []string
 
 	// Size is the initial size. The zero Size means DefaultSize.
@@ -212,16 +213,31 @@ func (t *Terminal) Read(p []byte) (int, error) { return t.impl.read(p) }
 func (t *Terminal) ReadAvailable(p []byte) (int, error) { return t.impl.readAvailable(p) }
 
 // Write writes input. It blocks while the program does not read its input.
+// It returns os.ErrDeadlineExceeded after a write deadline, and os.ErrClosed
+// after Close.
 func (t *Terminal) Write(p []byte) (int, error) { return t.impl.write(p) }
 
 // SetReadDeadline sets the time after which Read fails, including a Read in
 // progress. The zero time means no deadline.
-func (t *Terminal) SetReadDeadline(d time.Time) error { return t.impl.setReadDeadline(d) }
+func (t *Terminal) SetReadDeadline(d time.Time) error {
+	return deadlineErr(t.impl.setReadDeadline(d))
+}
 
 // SetWriteDeadline sets the time after which Write fails, including a Write in
 // progress. The zero time means no deadline. A Write that fails may have
 // written part of its input.
-func (t *Terminal) SetWriteDeadline(d time.Time) error { return t.impl.setWriteDeadline(d) }
+func (t *Terminal) SetWriteDeadline(d time.Time) error {
+	return deadlineErr(t.impl.setWriteDeadline(d))
+}
+
+// deadlineErr maps internal/poll.ErrFileClosing from os.File deadline methods
+// to os.ErrClosed so errors.Is(err, os.ErrClosed) matches after Close.
+func deadlineErr(err error) error {
+	if err != nil && !errors.Is(err, os.ErrClosed) && err.Error() == "use of closed file" {
+		return os.ErrClosed
+	}
+	return err
+}
 
 // Resize changes the size and notifies the program.
 func (t *Terminal) Resize(s Size) error {
