@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -117,17 +116,10 @@ func TestBatchFile(t *testing.T) {
 
 func TestPowerShell(t *testing.T) {
 	ps := filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-	// Write-Output is in a module that PowerShell finds by searching
-	// PSModulePath in order. On GitHub's Windows arm64 runners the machine
-	// value lists the Az modules first, and this command takes 22 s instead of
-	// 0.3 s. Unsetting the variable does not help, because PowerShell then reads
-	// the machine value, so the search is limited to the built-in modules.
-	builtin := filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "Modules")
-	env := slices.DeleteFunc(os.Environ(), func(kv string) bool {
-		return len(kv) >= len("PSModulePath=") && strings.EqualFold(kv[:len("PSModulePath=")], "PSModulePath=")
-	})
-	env = append(env, "PSModulePath="+builtin)
-	term := mustStart(t, Command{Path: ps, Args: []string{ps, "-NoProfile", "-Command", "Write-Output ('a'+'b'); exit 7"}, Env: env})
+	// Use a bare expression instead of Write-Output: Write-Output is in a
+	// module, and searching PSModulePath on GitHub's Windows arm64 runners
+	// scans the preinstalled Az modules for over 20 s.
+	term := mustStart(t, Command{Path: ps, Args: []string{ps, "-NoProfile", "-Command", "'a'+'b'; exit 7"}})
 	if out := readAll(t, term); !strings.Contains(out, "ab") {
 		t.Errorf("output %q", out)
 	}
