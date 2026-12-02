@@ -181,13 +181,17 @@ func newPipe(inbound bool) (*os.File, windows.Handle, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	mode, access := uint32(windows.PIPE_ACCESS_OUTBOUND), uint32(windows.GENERIC_READ)
+	access := uint32(windows.GENERIC_READ)
 	if inbound {
-		mode, access = windows.PIPE_ACCESS_INBOUND, windows.GENERIC_WRITE
+		access = windows.GENERIC_WRITE
 	}
 	const bufSize = 64 << 10
+	// PIPE_ACCESS_DUPLEX gives the server end read-attribute access so Go's
+	// os.NewFile detects FILE_FLAG_OVERLAPPED and registers it with the poller
+	// (enabling SetWriteDeadline on the input pipe). The client end stays
+	// one-way.
 	server, err := windows.CreateNamedPipe(name,
-		mode|windows.FILE_FLAG_OVERLAPPED|windows.FILE_FLAG_FIRST_PIPE_INSTANCE,
+		windows.PIPE_ACCESS_DUPLEX|windows.FILE_FLAG_OVERLAPPED|windows.FILE_FLAG_FIRST_PIPE_INSTANCE,
 		windows.PIPE_TYPE_BYTE|windows.PIPE_REJECT_REMOTE_CLIENTS, 1, bufSize, bufSize, 0, sa)
 	if err != nil {
 		return nil, 0, fmt.Errorf("create pipe: %w", err)
@@ -197,7 +201,13 @@ func newPipe(inbound bool) (*os.File, windows.Handle, error) {
 		windows.CloseHandle(server)
 		return nil, 0, fmt.Errorf("open pipe: %w", err)
 	}
-	return os.NewFile(uintptr(server), "conpty"), client, nil
+	f := os.NewFile(uintptr(server), "conpty")
+	if err := f.SetDeadline(time.Time{}); err != nil {
+		f.Close()
+		windows.CloseHandle(client)
+		return nil, 0, fmt.Errorf("pipe is not pollable: %w", err)
+	}
+	return f, client, nil
 }
 
 func newJob() (windows.Handle, error) {
