@@ -129,7 +129,7 @@ func readUntil(t *testing.T, term *Terminal, want string) string {
 		n, err := term.Read(buf)
 		out = append(out, buf[:n]...)
 		if err != nil {
-			t.Fatalf("reading for %q: %v; output %q", want, err, out)
+			t.Fatalf("reading for %q: %v (%s); output %q", want, err, exitState(term), out)
 		}
 	}
 	return string(out)
@@ -140,9 +140,20 @@ func readAll(t *testing.T, term *Terminal) string {
 	term.SetReadDeadline(time.Now().Add(30 * time.Second))
 	out, err := io.ReadAll(term)
 	if err != nil {
-		t.Fatalf("reading: %v; last output %q", err, out[max(0, len(out)-200):])
+		t.Fatalf("reading: %v (%s); last output %q", err, exitState(term), out[max(0, len(out)-200):])
 	}
 	return string(out)
+}
+
+// exitState tells a program that never finishes from output that never ends.
+func exitState(term *Terminal) string {
+	select {
+	case <-term.Done():
+		st, err := term.Wait()
+		return fmt.Sprintf("program exited: %v, %v", st, err)
+	default:
+		return "program still running"
+	}
 }
 
 func within(t *testing.T, d time.Duration, what string, f func()) {

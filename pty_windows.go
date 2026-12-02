@@ -334,7 +334,10 @@ func readOverlapped(h windows.Handle, p []byte) (int, error) {
 	// did not start this operation.
 	o.HEvent = ev | 1
 	var n uint32
-	err = windows.ReadFile(h, buf, nil, o)
+	// The count comes from GetOverlappedResult, but done must not be nil:
+	// x/sys dereferences it in race builds.
+	var done uint32
+	err = windows.ReadFile(h, buf, &done, o)
 	if err == nil || err == windows.ERROR_IO_PENDING {
 		err = windows.GetOverlappedResult(h, o, &n, false)
 		if err == windows.ERROR_IO_INCOMPLETE {
