@@ -164,7 +164,7 @@ func TestEnsureFile(t *testing.T) {
 }
 
 func TestEnvBlock(t *testing.T) {
-	b := envBlock([]string{"A=1", "a=2", "=C:=C:\\"})
+	b := envBlock([]string{"_X=4", "Z=5", "A=1", "b=3", "a=2", "=C:=C:\\"})
 	if b[len(b)-1] != 0 || b[len(b)-2] != 0 {
 		t.Error("block is not terminated")
 	}
@@ -180,5 +180,20 @@ func TestEnvBlock(t *testing.T) {
 	if strings.Contains(joined, "A=1") || !strings.Contains(joined, "a=2") ||
 		!strings.Contains(strings.ToLower(joined), "systemroot=") {
 		t.Errorf("block %q", all)
+	}
+	wantOrder := []string{"=C:=C:\\", "a=2", "b=3", "Z=5", "_X=4"}
+	prev := -1
+	for _, want := range wantOrder {
+		idx := -1
+		for i, kv := range all {
+			if kv == want {
+				idx = i
+				break
+			}
+		}
+		if idx <= prev {
+			t.Fatalf("entries out of order: %q", all)
+		}
+		prev = idx
 	}
 }

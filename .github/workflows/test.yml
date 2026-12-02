@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   test:
     strategy:
@@ -37,6 +41,15 @@ jobs:
           CGO_ENABLED: "0"
       - if: matrix.race
         run: go test -race -count=2 -timeout 5m ./...
+      - name: Test amd64 binary on arm64 Windows
+        if: matrix.os == 'windows-11-arm'
+        env:
+          CGO_ENABLED: "0"
+          GOARCH: amd64
+        run: |
+          go test -c -o ptykit-amd64.test.exe .
+          ./ptykit-amd64.test.exe -test.count=2 -test.timeout=5m
+          rm -f ptykit-amd64.test.exe
       - name: Test cgroups
         if: runner.os == 'Linux'
         run: |
@@ -55,13 +68,16 @@ jobs:
           go-version-file: go.mod
       - name: Build and vet every target without cgo
         run: |
-          for t in darwin/amd64 darwin/arm64 linux/amd64 linux/arm64 linux/386 windows/amd64 windows/arm64; do
+          for t in darwin/amd64 darwin/arm64 linux/amd64 linux/arm64 linux/386 windows/amd64 windows/arm64 windows/386 freebsd/amd64; do
             echo "$t"
             CGO_ENABLED=0 GOOS=${t%/*} GOARCH=${t#*/} go vet ./...
           done
       - name: ConPTY is in Windows builds only
         run: |
-          test "$(GOOS=windows go list -f '{{len .EmbedFiles}}' .)" = 3
+          test "$(GOOS=windows GOARCH=amd64 go list -f '{{len .EmbedFiles}}' .)" = 3
+          test "$(GOOS=windows GOARCH=arm64 go list -f '{{len .EmbedFiles}}' .)" = 2
           for os in linux darwin; do test "$(GOOS=$os go list -f '{{len .EmbedFiles}}' .)" = 0; done
+      - name: Module files are tidy
+        run: go mod tidy -diff
       - name: Formatting
         run: test -z "$(gofmt -l .)"

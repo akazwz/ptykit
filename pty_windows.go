@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -214,14 +215,19 @@ func newJob() (windows.Handle, error) {
 	return job, nil
 }
 
-// envBlock encodes an environment for CreateProcess. Many programs fail
-// without SystemRoot, so it is added if missing.
+// envBlock encodes an environment for CreateProcess, sorted by upper-case key
+// as Windows expects. Many programs fail without SystemRoot, so it is added if
+// missing.
 func envBlock(env []string) []uint16 {
 	if root, ok := os.LookupEnv("SystemRoot"); ok {
 		env = append([]string{"SystemRoot=" + root}, env...)
 	}
+	deduped := dedupEnv(env, true)
+	slices.SortFunc(deduped, func(a, b string) int {
+		return strings.Compare(envUpperKey(a), envUpperKey(b))
+	})
 	var b []uint16
-	for _, kv := range dedupEnv(env, true) {
+	for _, kv := range deduped {
 		b = append(b, utf16.Encode([]rune(kv))...)
 		b = append(b, 0)
 	}
@@ -229,6 +235,19 @@ func envBlock(env []string) []uint16 {
 		b = append(b, 0)
 	}
 	return append(b, 0)
+}
+
+func envUpperKey(kv string) string {
+	j := strings.IndexByte(kv, '=')
+	if j == 0 {
+		if k := strings.IndexByte(kv[1:], '='); k >= 0 {
+			j = k + 1
+		}
+	}
+	if j <= 0 {
+		return ""
+	}
+	return strings.ToUpper(kv[:j])
 }
 
 // packCoord encodes a size as a COORD passed by value.
