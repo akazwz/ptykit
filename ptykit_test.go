@@ -91,7 +91,7 @@ func helper(mode string, args []string) {
 	}
 }
 
-func helperCommand(t *testing.T, mode string, args ...string) Command {
+func helperCommand(t testing.TB, mode string, args ...string) Command {
 	t.Helper()
 	exe, err := os.Executable()
 	if err != nil {
@@ -104,7 +104,7 @@ func helperCommand(t *testing.T, mode string, args ...string) Command {
 	}
 }
 
-func mustStart(t *testing.T, c Command) *Terminal {
+func mustStart(t testing.TB, c Command) *Terminal {
 	t.Helper()
 	term, err := Start(c)
 	if err != nil {
@@ -119,7 +119,7 @@ func mustStart(t *testing.T, c Command) *Terminal {
 }
 
 // readUntil reads until the output contains want.
-func readUntil(t *testing.T, term *Terminal, want string) string {
+func readUntil(t testing.TB, term *Terminal, want string) string {
 	t.Helper()
 	term.SetReadDeadline(time.Now().Add(20 * time.Second))
 	defer term.SetReadDeadline(time.Time{})

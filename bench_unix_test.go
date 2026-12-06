@@ -1,0 +1,310 @@
+//go:build darwin || linux
+
+package ptykit
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"os"
+	"strconv"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// counters are what a benchmark cost this process beyond wall time.
+type counters struct {
+	syscalls, mach, csw int64 // -1 when the system does not count them
+}
+
+// meter reports per-op CPU time, system calls and context switches of this
+// process. The program in the terminal is another process and is not counted.
+type meter struct {
+	cpu time.Duration
+	c   counters
+}
+
+func cpuTime() time.Duration {
+	var ru unix.Rusage
+	if unix.Getrusage(unix.RUSAGE_SELF, &ru) != nil {
+		return 0
+	}
+	return time.Duration(ru.Utime.Nano() + ru.Stime.Nano())
+}
+
+func startMeter() meter { return meter{cpu: cpuTime(), c: processCounters()} }
+
+func (m meter) report(b *testing.B) {
+	b.StopTimer()
+	cpu, c := cpuTime(), processCounters()
+	n := float64(b.N)
+	b.ReportMetric(float64(cpu-m.cpu)/n, "cpu-ns/op")
+	if c.syscalls >= 0 {
+		b.ReportMetric(float64(c.syscalls-m.c.syscalls)/n, "sys/op")
+		b.ReportMetric(float64(c.mach-m.c.mach)/n, "mach/op")
+	}
+	if c.csw >= 0 {
+		b.ReportMetric(float64(c.csw-m.c.csw)/n, "csw/op")
+	}
+}
+
+// benchHelper runs the programs the benchmarks start in the terminal.
+func benchHelper(mode string, args []string) {
+	switch mode {
+	case "pump":
+		// pump SIZE COUNT: after a line of input, writes COUNT lines of SIZE
+		// bytes, one write each, as seq or a program printing lines does.
+		size, _ := strconv.Atoi(args[0])
+		count, _ := strconv.Atoi(args[1])
+		line := bytes.Repeat([]byte{'x'}, size)
+		line[size-1] = '\n'
+		os.Stdout.WriteString("ready\n")
+		var go_ [64]byte
+		unix.Read(0, go_[:])
+		for range count {
+			for p := line; len(p) > 0; {
+				n, err := unix.Write(1, p)
+				if err == unix.EINTR || err == unix.EAGAIN {
+					continue
+				}
+				if err != nil {
+					os.Exit(1)
+				}
+				p = p[n:]
+			}
+		}
+	case "echo-raw":
+		// Writes back what it reads, at once, with the terminal raw.
+		makeRaw(0)
+		os.Stdout.WriteString("ready")
+		var buf [4096]byte
+		for {
+			n, err := unix.Read(0, buf[:])
+			if err == unix.EINTR {
+				continue
+			}
+			if err != nil || n == 0 {
+				os.Exit(0)
+			}
+			unix.Write(1, buf[:n])
+		}
+	case "sink":
+		// Reads its input and discards it, with the terminal raw.
+		makeRaw(0)
+		os.Stdout.WriteString("ready")
+		var buf [4096]byte
+		for {
+			n, err := unix.Read(0, buf[:])
+			if err == unix.EINTR {
+				continue
+			}
+			if err != nil || n == 0 {
+				os.Exit(0)
+			}
+		}
+	}
+}
+
+// startPump starts a pump writing count lines of size bytes, and returns once
+// it is waiting for the go-ahead.
+func startPump(b *testing.B, size, count int) *Terminal {
+	term := mustStart(b, helperCommand(b, "pump", strconv.Itoa(size), strconv.Itoa(count)))
+	readUntil(b, term, "ready\r\n")
+	return term
+}
+
+// drainLoop reads until EOF the way latch's shim does: a Read that may wait,
+// then, if avail, ReadAvailable for whatever else has arrived. work is spent
+// on each chunk, as the shim spends it passing a chunk on. It returns the
+// bytes, the reads that returned output, and the chunks handed on.
+func drainLoop(b *testing.B, term *Terminal, avail bool, work time.Duration) (total, reads, chunks int) {
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := term.Read(buf)
+		if n > 0 {
+			reads++
+		}
+		for avail && err == nil && n > 0 && n < len(buf) {
+			m, aerr := term.ReadAvailable(buf[n:])
+			if m == 0 || aerr != nil {
+				break
+			}
+			reads++
+			n += m
+		}
+		if n > 0 {
+			chunks++
+			total += n
+			for start := time.Now(); time.Since(start) < work; {
+			}
+		}
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				b.Fatal(err)
+			}
+			return total, reads, chunks
+		}
+	}
+}
+
+func benchPump(b *testing.B, size int, avail bool, work time.Duration) {
+	term := startPump(b, size, b.N)
+	b.SetBytes(int64(size))
+	b.ReportAllocs()
+	b.ResetTimer()
+	m := startMeter()
+	if _, err := term.Write([]byte("go\n")); err != nil {
+		b.Fatal(err)
+	}
+	total, reads, chunks := drainLoop(b, term, avail, work)
+	m.report(b)
+	// Output processing turns each \n into \r\n.
+	if want := b.N * (size + 1); total < want {
+		b.Fatalf("read %d bytes, want %d", total, want)
+	}
+	b.ReportMetric(float64(total)/float64(max(reads, 1)), "B/read")
+	b.ReportMetric(float64(total)/float64(max(chunks, 1)), "B/chunk")
+}
+
+// BenchmarkReadLines is the shim's read loop under seq: one 15-byte write
+// at a time. An op is one line.
+func BenchmarkReadLines(b *testing.B) { benchPump(b, 15, true, 0) }
+
+// BenchmarkReadLinesNoAvail is the same with Read alone.
+func BenchmarkReadLinesNoAvail(b *testing.B) { benchPump(b, 15, false, 0) }
+
+// BenchmarkReadLinesWork spends 2 µs on each chunk, about what passing it on
+// costs the shim.
+func BenchmarkReadLinesWork(b *testing.B) { benchPump(b, 15, true, 2*time.Microsecond) }
+
+// BenchmarkReadLinesWorkNoAvail is the same with Read alone.
+func BenchmarkReadLinesWorkNoAvail(b *testing.B) { benchPump(b, 15, false, 2*time.Microsecond) }
+
+// BenchmarkReadBulk is cat of a large file: 64 KiB writes.
+func BenchmarkReadBulk(b *testing.B) { benchPump(b, 64*1024, true, 0) }
+
+// BenchmarkEcho is a keystroke's round trip: write one byte, read it back
+// from a program that echoes it.
+func BenchmarkEcho(b *testing.B) {
+	term := mustStart(b, helperCommand(b, "echo-raw"))
+	readUntil(b, term, "ready")
+	key, buf := []byte{'k'}, make([]byte, 4096)
+	b.ReportAllocs()
+	b.ResetTimer()
+	m := startMeter()
+	for range b.N {
+		if _, err := term.Write(key); err != nil {
+			b.Fatal(err)
+		}
+		for got := 0; got < 1; {
+			n, err := term.Read(buf)
+			if err != nil {
+				b.Fatal(err)
+			}
+			got += n
+		}
+	}
+	m.report(b)
+}
+
+// BenchmarkEchoGoroutines is the round trip with input and output on their own
+// goroutines, as in latch's shim.
+func BenchmarkEchoGoroutines(b *testing.B) {
+	term := mustStart(b, helperCommand(b, "echo-raw"))
+	readUntil(b, term, "ready")
+	in, out := make(chan struct{}, 1), make(chan struct{}, 1)
+	go func() {
+		key := []byte{'k'}
+		for range in {
+			if _, err := term.Write(key); err != nil {
+				return
+			}
+		}
+	}()
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, err := term.Read(buf)
+			if err != nil {
+				close(out)
+				return
+			}
+			for range n {
+				out <- struct{}{}
+			}
+		}
+	}()
+	b.ResetTimer()
+	m := startMeter()
+	for range b.N {
+		in <- struct{}{}
+		<-out
+	}
+	m.report(b)
+	close(in)
+}
+
+// BenchmarkWriteKey is writing one keystroke to a program that reads it.
+func BenchmarkWriteKey(b *testing.B) {
+	term := mustStart(b, helperCommand(b, "sink"))
+	readUntil(b, term, "ready")
+	key := []byte{'k'}
+	b.ResetTimer()
+	m := startMeter()
+	for range b.N {
+		if _, err := term.Write(key); err != nil {
+			b.Fatal(err)
+		}
+	}
+	m.report(b)
+}
+
+// BenchmarkReadAvailableEmpty is ReadAvailable when nothing has arrived, the
+// call that ends every drain in the shim.
+func BenchmarkReadAvailableEmpty(b *testing.B) {
+	term := mustStart(b, helperCommand(b, "sleep"))
+	readUntil(b, term, "ready\r\n")
+	buf := make([]byte, 32*1024)
+	b.ReportAllocs()
+	b.ResetTimer()
+	m := startMeter()
+	for range b.N {
+		if n, err := term.ReadAvailable(buf); n != 0 || err != nil {
+			b.Fatal(n, err)
+		}
+	}
+	m.report(b)
+}
+
+// BenchmarkSetReadDeadline is the shim pausing and resuming its reader: an op
+// sets a deadline of now and clears it.
+func BenchmarkSetReadDeadline(b *testing.B) {
+	term := mustStart(b, helperCommand(b, "sleep"))
+	readUntil(b, term, "ready\r\n")
+	b.ReportAllocs()
+	b.ResetTimer()
+	m := startMeter()
+	for range b.N {
+		term.SetReadDeadline(time.Now())
+		term.SetReadDeadline(time.Time{})
+	}
+	m.report(b)
+}
+
+// BenchmarkResize alternates between two sizes.
+func BenchmarkResize(b *testing.B) {
+	term := mustStart(b, helperCommand(b, "sleep"))
+	readUntil(b, term, "ready\r\n")
+	sizes := [2]Size{{Cols: 80, Rows: 24}, {Cols: 120, Rows: 40}}
+	b.ReportAllocs()
+	b.ResetTimer()
+	m := startMeter()
+	for i := range b.N {
+		if err := term.Resize(sizes[i&1]); err != nil {
+			b.Fatal(err)
+		}
+	}
+	m.report(b)
+}
