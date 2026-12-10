@@ -6,9 +6,11 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"net"
 	"os"
 	"os/signal"
 	"strconv"
+	"syscall"
 	"testing"
 	"time"
 
@@ -219,18 +221,34 @@ func BenchmarkEcho(b *testing.B) {
 	m.report(b)
 }
 
-// BenchmarkEchoGoroutines is the round trip with input and output on their own
-// goroutines, as in latch's shim.
+// BenchmarkEchoGoroutines is a keystroke's round trip through latch's shim:
+// the daemon at the other end of a socket, a goroutine taking input off the
+// socket and queueing it for the goroutine that writes the terminal (the
+// shim's queueInput and writeInputLoop), and one reading the terminal and
+// writing its output to the socket.
 func BenchmarkEchoGoroutines(b *testing.B) {
 	term := mustStart(b, helperCommand(b, "echo-raw"))
 	readUntil(b, term, "ready")
-	in, out := make(chan struct{}, 1), make(chan struct{}, 1)
+	daemon, conn := socketPair(b)
+	defer daemon.Close()
+	defer conn.Close()
+	in := make(chan []byte, 64)
 	go func() {
-		key := []byte{'k'}
-		for range in {
-			if _, err := term.Write(key); err != nil {
+		for p := range in {
+			if _, err := term.Write(p); err != nil {
 				return
 			}
+		}
+	}()
+	go func() {
+		defer close(in)
+		buf := make([]byte, 4096)
+		for {
+			n, err := conn.Read(buf)
+			if err != nil {
+				return
+			}
+			in <- bytes.Clone(buf[:n])
 		}
 	}()
 	go func() {
@@ -238,22 +256,57 @@ func BenchmarkEchoGoroutines(b *testing.B) {
 		for {
 			n, err := term.Read(buf)
 			if err != nil {
-				close(out)
 				return
 			}
-			for range n {
-				out <- struct{}{}
+			if _, err := conn.Write(buf[:n]); err != nil {
+				return
 			}
 		}
 	}()
+	key, buf := []byte{'k'}, make([]byte, 4096)
 	b.ResetTimer()
 	m := startMeter()
 	for range b.N {
-		in <- struct{}{}
-		<-out
+		if _, err := daemon.Write(key); err != nil {
+			b.Fatal(err)
+		}
+		for got := 0; got < 1; {
+			n, err := daemon.Read(buf)
+			if err != nil {
+				b.Fatal(err)
+			}
+			got += n
+		}
 	}
 	m.report(b)
-	close(in)
+}
+
+// socketPair returns the two ends of a connected Unix socket, in the
+// netpoller as the shim's connection to the daemon is.
+func socketPair(b *testing.B) (net.Conn, net.Conn) {
+	// macOS has no SOCK_CLOEXEC: as the net package there, hold ForkLock so
+	// that no program starts with the descriptors before they are marked.
+	syscall.ForkLock.RLock()
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	if err == nil {
+		unix.CloseOnExec(fds[0])
+		unix.CloseOnExec(fds[1])
+	}
+	syscall.ForkLock.RUnlock()
+	if err != nil {
+		b.Fatal(err)
+	}
+	var conns [2]net.Conn
+	for i, fd := range fds {
+		f := os.NewFile(uintptr(fd), "socket")
+		c, err := net.FileConn(f) // a duplicate of f's descriptor
+		f.Close()
+		if err != nil {
+			b.Fatal(err)
+		}
+		conns[i] = c
+	}
+	return conns[0], conns[1]
 }
 
 // BenchmarkWriteKey is writing one keystroke to a program that reads it.
