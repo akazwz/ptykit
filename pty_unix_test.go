@@ -176,6 +176,28 @@ func TestWriteBlocks(t *testing.T) {
 	})
 }
 
+// TestWriteEndsWhenNoneCanRead is a Write waiting for room when the program
+// dies: no process has the terminal open, so it fails rather than waiting
+// for nothing.
+func TestWriteEndsWhenNoneCanRead(t *testing.T) {
+	term := mustStart(t, helperCommand(t, "raw-sleep"))
+	readUntil(t, term, "ready")
+	errc := make(chan error, 1)
+	go func() {
+		_, err := term.Write(make([]byte, 1<<20))
+		errc <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+	if err := unix.Kill(term.Pid(), unix.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	within(t, 5*time.Second, "Write", func() {
+		if err := <-errc; !errors.Is(err, unix.EIO) {
+			t.Errorf("Write: %v, want EIO", err)
+		}
+	})
+}
+
 // TestDeadlineSetWhileNoneWaits sets deadlines while no call waits, and then
 // starts the call: one already past fails it at once, even with output or
 // room there, and one ahead ends its wait.

@@ -221,7 +221,8 @@ func (t *Terminal) ReadAvailable(p []byte) (int, error) { return t.impl.readAvai
 
 // Write writes input. It blocks while the program does not read its input.
 // It returns os.ErrDeadlineExceeded after a write deadline, and os.ErrClosed
-// after Close.
+// after Close. On macOS and Linux, once no process has the terminal open, a
+// Write that would wait fails with an error wrapping syscall.EIO.
 func (t *Terminal) Write(p []byte) (int, error) { return t.impl.write(p) }
 
 // SetReadDeadline sets the time after which Read fails, including a Read in

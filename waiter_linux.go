@@ -245,6 +245,10 @@ func (t *terminal) writeSome(ep uintptr) bool {
 				}
 				continue
 			}
+			if hungUp(t.fd) {
+				t.werr = &os.PathError{Op: "write", Path: masterName, Err: unix.EIO}
+				break
+			}
 			if !t.wwait {
 				t.wwait = true
 				t.wdl.wait()
@@ -265,6 +269,16 @@ func (t *terminal) writeSome(ep uintptr) bool {
 		t.disarm(int(ep))
 	}
 	return true
+}
+
+// hungUp reports whether no process has the terminal open any more. Linux
+// then still takes input until the buffer is full, and after that every
+// write fails with EAGAIN and wakes the writer that waits for room, so a
+// Write that waited would spin until Close.
+func hungUp(fd int) bool {
+	p := [1]unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}
+	n, err := unix.Poll(p[:], 0)
+	return err == nil && n > 0 && p[0].Revents&unix.POLLHUP != 0
 }
 
 func (t *terminal) arm(ep int) error {

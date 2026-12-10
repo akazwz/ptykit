@@ -29,6 +29,7 @@ ReadLines 一组的改前用的是旧的帮助程序；只换帮助程序、库�
 - **截止时间不急着交给运行时，设置只做一次 CAS（`deadline`）**：SetReadDeadline 只记下时间，有调用要在 netpoller 里等、或正在等时才交给 `os.File`；shim 暂停、恢复读协程那样设了又清、中间没人等的截止时间，不进运行时。时间存成相对终端启动时（带单调时钟读数）的纳秒数，和“已关闭”放在同一个 64 位原子字里，设置就是一次比较交换，不加锁。SetReadDeadline 从 187 ns 降到 73 ns，Rust 是 88.5 ns。这个基准每次还调一次 `time.Now()`：Go 的 `time.Time` 同时读墙钟和单调时钟，41.5 ns，Rust 的 `Instant::now()` 只读单调时钟，19.9 ns；ptykit 自己的部分比 Rust 省得多，抵掉了这 21.6 ns。
 - **没有写截止时间时直接写**：只有写不下才进 netpoller 等。WriteKey 比 Rust 快 1.7–3.6%（各轮）。
 - **基准里终端中的程序也直接做系统调用（`bench_unix_test.go` 的 `helperRead`、`helperWrite`）**：Rust 基准的帮助程序经 libc 读写，Go 的经 `unix.Read`、`unix.Write` 时多了调度器的记账，ReadLines 每行多 3–5%，记在了读的一方头上。两边做同一件事之后，ReadLines 一组 Go 比 Rust 快 0.5–2%。
+- **程序退出后，等着写的 Write 返回 EIO（修 bug）**：Linux 上没有进程再打开终端时，写 master 照样成功，直到缓冲区满，之后每次写都是 EAGAIN，而且每次都叫醒等空间的写者。以前（包括 `38eb290`，那时 master 是 netpoller 里的 `os.File`）这样的 Write 会一直空转、占满一个核，直到 Close；基准里一次 WriteKey 的程序意外退出时，测试进程 7 分钟用掉了 430 s CPU。现在等之前先看 master 是否已挂断（`poll` 的 POLLHUP），挂断就返回 EIO，和 macOS 一样（macOS 上写本来就返回 EIO）。`TestWriteEndsWhenNoneCanRead` 钉住它。基准里那个程序为什么退出没有查清，同样的基准反复跑了 400 次没有再出现。
 
 ## 试过、没有留下的
 
