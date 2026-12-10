@@ -176,6 +176,47 @@ func TestWriteBlocks(t *testing.T) {
 	})
 }
 
+// TestDeadlineSetWhileNoneWaits sets deadlines while no call waits, and then
+// starts the call: one already past fails it at once, even with output or
+// room there, and one ahead ends its wait.
+func TestDeadlineSetWhileNoneWaits(t *testing.T) {
+	term := mustStart(t, helperCommand(t, "echo-raw"))
+	readUntil(t, term, "ready")
+	if _, err := term.Write([]byte("k")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond) // the echo is there to read
+
+	term.SetReadDeadline(time.Now().Add(-time.Second))
+	buf := make([]byte, 64)
+	if n, err := term.Read(buf); !errors.Is(err, os.ErrDeadlineExceeded) || n != 0 {
+		t.Errorf("Read after a past deadline = %d, %v", n, err)
+	}
+	term.SetWriteDeadline(time.Now().Add(-time.Second))
+	if n, err := term.Write([]byte("k")); !errors.Is(err, os.ErrDeadlineExceeded) || n != 0 {
+		t.Errorf("Write after a past deadline = %d, %v", n, err)
+	}
+
+	term.SetReadDeadline(time.Time{})
+	term.SetWriteDeadline(time.Time{})
+	if n, err := term.Read(buf); err != nil || n != 1 {
+		t.Fatalf("Read after clearing the deadline = %d, %v", n, err)
+	}
+	term.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	start := time.Now()
+	if _, err := term.Read(buf); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Errorf("Read waiting past its deadline = %v", err)
+	}
+	if d := time.Since(start); d < 50*time.Millisecond || d > 5*time.Second {
+		t.Errorf("Read ended after %v, want about 100ms", d)
+	}
+	term.SetReadDeadline(time.Time{})
+	if _, err := term.Write([]byte("j")); err != nil {
+		t.Fatal(err)
+	}
+	readUntil(t, term, "j")
+}
+
 func TestCloseKillsProcessGroups(t *testing.T) {
 	// Job control gives each job its own process group. They ignore SIGHUP, so
 	// only being killed ends them.

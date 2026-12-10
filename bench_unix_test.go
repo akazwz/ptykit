@@ -53,7 +53,14 @@ func (m meter) report(b *testing.B) {
 	}
 }
 
-// benchHelper runs the programs the benchmarks start in the terminal.
+// benchHelper runs the programs the benchmarks start in the terminal. They
+// read and write with helperRead and helperWrite, which on Linux are system
+// calls made directly, as the Rust benchmarks' programs make them through
+// libc. Through unix.Read and unix.Write each also costs Go's syscall
+// bookkeeping in the program: in ReadLines that was 3-5% of the time per
+// line, which the benchmark showed as the reader's, and in Echo about 0.15 µs
+// of the round trip. A call that blocks this way keeps the program's P, and
+// the program has nothing else to run.
 func benchHelper(mode string, args []string) {
 	switch mode {
 	case "pump":
@@ -65,10 +72,10 @@ func benchHelper(mode string, args []string) {
 		line[size-1] = '\n'
 		os.Stdout.WriteString("ready\n")
 		var go_ [64]byte
-		unix.Read(0, go_[:])
+		helperRead(0, go_[:])
 		for range count {
 			for p := line; len(p) > 0; {
-				n, err := unix.Write(1, p)
+				n, err := helperWrite(1, p)
 				if err == unix.EINTR || err == unix.EAGAIN {
 					continue
 				}
@@ -84,14 +91,14 @@ func benchHelper(mode string, args []string) {
 		os.Stdout.WriteString("ready")
 		var buf [4096]byte
 		for {
-			n, err := unix.Read(0, buf[:])
+			n, err := helperRead(0, buf[:])
 			if err == unix.EINTR {
 				continue
 			}
 			if err != nil || n == 0 {
 				os.Exit(0)
 			}
-			unix.Write(1, buf[:n])
+			helperWrite(1, buf[:n])
 		}
 	case "still":
 		// Waits without handling SIGWINCH, like most programs and the
@@ -108,7 +115,7 @@ func benchHelper(mode string, args []string) {
 		os.Stdout.WriteString("ready")
 		var buf [4096]byte
 		for {
-			n, err := unix.Read(0, buf[:])
+			n, err := helperRead(0, buf[:])
 			if err == unix.EINTR {
 				continue
 			}

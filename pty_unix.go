@@ -19,20 +19,22 @@ import (
 const closeTimeout = 5 * time.Second
 
 type terminal struct {
-	master *os.File
 	proc   *os.Process
 	cgroup *cgroup // nil unless Command.Cgroup was set
 
-	// fd is the master's descriptor, for the calls that do not go through
-	// the poller. mu is held for reading while fd is in use, and for writing
-	// to set closed, after which fd is no longer used. This keeps a call from
-	// reaching a descriptor that close has freed and something else reused.
+	// fd is the master's descriptor. mu is held for reading while fd is
+	// used outside the waiter, and for writing to set closed, after which fd
+	// is no longer used that way. This keeps a call from reaching a
+	// descriptor that close has freed and something else reused.
 	// SyscallConn's Control does the same through more calls and closures
 	// around the system call, which cost more right after it: on Linux
-	// Resize took 469 ns that way and takes 410 ns this way.
+	// Resize took 469 ns that way and 410 ns this way, both through
+	// unix.Syscall.
 	fd     int
 	mu     sync.RWMutex
 	closed bool
+
+	waiter // how Read and Write wait for the master, per system
 
 	done    chan struct{} // closed once status and waitErr are set
 	status  ExitStatus
@@ -41,6 +43,9 @@ type terminal struct {
 	closeOnce sync.Once
 	closeErr  error
 }
+
+// masterName names the master in errors.
+const masterName = "/dev/ptmx"
 
 func start(c Command) (*terminal, error) {
 	if err := unix.Access(c.Path, unix.X_OK); err != nil {
@@ -63,19 +68,19 @@ func startIn(c Command, cg *cgroup) (*terminal, error) {
 	if err != nil {
 		return nil, &StartError{Stage: StageTerminal, Err: err}
 	}
-	// Non-blocking mode makes os.File use the poller, which is what lets Close
-	// and deadlines interrupt reads and writes.
+	// Non-blocking mode lets Close and deadlines interrupt reads and writes:
+	// they wait in Go's netpoller, not in the system call.
 	if err := unix.SetNonblock(fd, true); err != nil {
 		unix.Close(fd)
 		return nil, &StartError{Stage: StageTerminal, Err: err}
 	}
-	master := os.NewFile(uintptr(fd), "/dev/ptmx")
-	fail := func(stage StartStage, path string, err error) (*terminal, error) {
-		master.Close()
-		return nil, &StartError{Stage: stage, Path: path, Err: err}
+	t := &terminal{fd: fd, done: make(chan struct{})}
+	if err := t.openWaiter(); err != nil { // it has closed fd
+		return nil, &StartError{Stage: StageTerminal, Err: err}
 	}
-	if err := master.SetDeadline(time.Time{}); err != nil {
-		return fail(StageTerminal, "", fmt.Errorf("terminal is not pollable: %w", err))
+	fail := func(stage StartStage, path string, err error) (*terminal, error) {
+		t.closeMaster()
+		return nil, &StartError{Stage: stage, Path: path, Err: err}
 	}
 
 	sfd, err := openRetry(name, unix.O_RDWR|unix.O_NOCTTY|unix.O_CLOEXEC)
@@ -100,7 +105,7 @@ func startIn(c Command, cg *cgroup) (*terminal, error) {
 		return fail(StageProcess, c.Path, cause(err))
 	}
 
-	t := &terminal{master: master, fd: fd, proc: proc, cgroup: cg, done: make(chan struct{})}
+	t.proc, t.cgroup = proc, cg
 	go t.watch()
 	return t, nil
 }
@@ -141,26 +146,6 @@ func (t *terminal) watch() {
 
 func (t *terminal) pid() int { return t.proc.Pid }
 
-// read waits in Go's netpoller, which registers every descriptor for both
-// input and output. A program reading its input makes the kernel signal the
-// master writable, so on Linux a read waiting for an echo wakes once for that
-// and once for the echo: in BenchmarkEcho, against a wait registered for
-// input alone, 2 wakes instead of 1, about 2.8 µs more CPU and 0.9 µs more
-// per round trip. Waiting outside the netpoller would mean a thread per read
-// and deadlines and Close done again by hand; the netpoller is kept.
-func (t *terminal) read(p []byte) (int, error) {
-	n, err := t.master.Read(p)
-	if err != nil {
-		err = readError(err)
-	}
-	return n, err
-}
-
-func (t *terminal) write(p []byte) (int, error) { return t.master.Write(p) }
-
-func (t *terminal) setReadDeadline(d time.Time) error  { return t.master.SetReadDeadline(d) }
-func (t *terminal) setWriteDeadline(d time.Time) error { return t.master.SetWriteDeadline(d) }
-
 func (t *terminal) readAvailable(p []byte) (int, error) {
 	t.mu.RLock()
 	if t.closed {
@@ -171,16 +156,16 @@ func (t *terminal) readAvailable(p []byte) (int, error) {
 		t.mu.RUnlock()
 		return 0, nil
 	}
-	n, err := unix.Read(t.fd, p)
+	n, err := sysRead(t.fd, p)
 	for err == unix.EINTR {
-		n, err = unix.Read(t.fd, p)
+		n, err = sysRead(t.fd, p)
 	}
 	t.mu.RUnlock()
 	switch {
 	case err == unix.EAGAIN:
 		return 0, nil
 	case err != nil:
-		return 0, readError(&os.PathError{Op: "read", Path: t.master.Name(), Err: err})
+		return 0, readError(&os.PathError{Op: "read", Path: masterName, Err: err})
 	case n == 0:
 		return 0, io.EOF
 	}
@@ -207,12 +192,6 @@ func (t *terminal) resize(s Size) error {
 	return err
 }
 
-func setWinsize(fd int, s Size) error {
-	return unix.IoctlSetWinsize(fd, unix.TIOCSWINSZ, &unix.Winsize{
-		Row: s.Rows, Col: s.Cols, Xpixel: s.XPixel, Ypixel: s.YPixel,
-	})
-}
-
 func (t *terminal) close() error {
 	t.closeOnce.Do(func() { t.closeErr = t.doClose() })
 	return t.closeErr
@@ -224,10 +203,7 @@ func (t *terminal) doClose() error {
 	// exit until their output is read.
 	sid := t.proc.Pid
 	remaining, killErr := t.killAll(sid)
-	t.mu.Lock()
-	t.closed = true
-	t.mu.Unlock()
-	closeErr := t.master.Close()
+	closeErr := t.closeMaster()
 
 	deadline := time.Now().Add(closeTimeout)
 	for pause := time.Millisecond; ; pause = min(pause*2, 50*time.Millisecond) {
@@ -255,6 +231,14 @@ func (t *terminal) doClose() error {
 		return errors.Join(ErrProcessesRemain, killErr, closeErr, reapErr)
 	}
 	return errors.Join(closeErr, reapErr)
+}
+
+// closeMaster ends the calls in progress on the master and closes it.
+func (t *terminal) closeMaster() error {
+	t.mu.Lock()
+	t.closed = true
+	t.mu.Unlock()
+	return t.closeWaiter()
 }
 
 func (t *terminal) exited() bool {

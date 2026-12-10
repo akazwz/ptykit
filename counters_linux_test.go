@@ -11,3 +11,6 @@ func processCounters() counters {
 	}
 	return counters{syscalls: -1, mach: -1, csw: int64(ru.Nvcsw) + int64(ru.Nivcsw)}
 }
+
+func helperRead(fd int, p []byte) (int, error)  { return sysRead(fd, p) }
+func helperWrite(fd int, p []byte) (int, error) { return sysWrite(fd, p) }
