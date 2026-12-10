@@ -23,6 +23,17 @@ type terminal struct {
 	proc   *os.Process
 	cgroup *cgroup // nil unless Command.Cgroup was set
 
+	// fd is the master's descriptor, for the calls that do not go through
+	// the poller. mu is held for reading while fd is in use, and for writing
+	// to set closed, after which fd is no longer used. This keeps a call from
+	// reaching a descriptor that close has freed and something else reused.
+	// SyscallConn's Control does the same through more calls and closures
+	// around the system call, which cost more right after it: on Linux
+	// Resize took 469 ns that way and takes 410 ns this way.
+	fd     int
+	mu     sync.RWMutex
+	closed bool
+
 	done    chan struct{} // closed once status and waitErr are set
 	status  ExitStatus
 	waitErr error
@@ -89,7 +100,7 @@ func startIn(c Command, cg *cgroup) (*terminal, error) {
 		return fail(StageProcess, c.Path, cause(err))
 	}
 
-	t := &terminal{master: master, proc: proc, cgroup: cg, done: make(chan struct{})}
+	t := &terminal{master: master, fd: fd, proc: proc, cgroup: cg, done: make(chan struct{})}
 	go t.watch()
 	return t, nil
 }
@@ -130,9 +141,19 @@ func (t *terminal) watch() {
 
 func (t *terminal) pid() int { return t.proc.Pid }
 
+// read waits in Go's netpoller, which registers every descriptor for both
+// input and output. A program reading its input makes the kernel signal the
+// master writable, so on Linux a read waiting for an echo wakes once for that
+// and once for the echo: in BenchmarkEcho, against a wait registered for
+// input alone, 2 wakes instead of 1, about 2.8 µs more CPU and 0.9 µs more
+// per round trip. Waiting outside the netpoller would mean a thread per read
+// and deadlines and Close done again by hand; the netpoller is kept.
 func (t *terminal) read(p []byte) (int, error) {
 	n, err := t.master.Read(p)
-	return n, readError(err)
+	if err != nil {
+		err = readError(err)
+	}
+	return n, err
 }
 
 func (t *terminal) write(p []byte) (int, error) { return t.master.Write(p) }
@@ -140,32 +161,30 @@ func (t *terminal) write(p []byte) (int, error) { return t.master.Write(p) }
 func (t *terminal) setReadDeadline(d time.Time) error  { return t.master.SetReadDeadline(d) }
 func (t *terminal) setWriteDeadline(d time.Time) error { return t.master.SetWriteDeadline(d) }
 
-func (t *terminal) readAvailable(p []byte) (n int, err error) {
-	cerr := t.control(func(fd int) error {
-		if len(p) == 0 {
-			return nil
-		}
-		for {
-			n, err = unix.Read(fd, p)
-			if err != unix.EINTR {
-				break
-			}
-		}
-		switch {
-		case err == unix.EAGAIN:
-			n, err = 0, nil
-		case err != nil:
-			n = 0
-			err = readError(&os.PathError{Op: "read", Path: t.master.Name(), Err: err})
-		case n == 0:
-			err = io.EOF
-		}
-		return nil
-	})
-	if cerr != nil {
-		return 0, cerr
+func (t *terminal) readAvailable(p []byte) (int, error) {
+	t.mu.RLock()
+	if t.closed {
+		t.mu.RUnlock()
+		return 0, os.ErrClosed
 	}
-	return n, err
+	if len(p) == 0 {
+		t.mu.RUnlock()
+		return 0, nil
+	}
+	n, err := unix.Read(t.fd, p)
+	for err == unix.EINTR {
+		n, err = unix.Read(t.fd, p)
+	}
+	t.mu.RUnlock()
+	switch {
+	case err == unix.EAGAIN:
+		return 0, nil
+	case err != nil:
+		return 0, readError(&os.PathError{Op: "read", Path: t.master.Name(), Err: err})
+	case n == 0:
+		return 0, io.EOF
+	}
+	return n, nil
 }
 
 // readError maps EIO to io.EOF. Linux reports EIO when no process has the
@@ -178,20 +197,14 @@ func readError(err error) error {
 }
 
 func (t *terminal) resize(s Size) error {
-	return t.control(func(fd int) error { return setWinsize(fd, s) })
-}
-
-// control runs f with the master, which stays open for the duration.
-func (t *terminal) control(f func(fd int) error) error {
-	rc, err := t.master.SyscallConn()
-	if err != nil {
-		return err
+	t.mu.RLock()
+	if t.closed {
+		t.mu.RUnlock()
+		return os.ErrClosed
 	}
-	var ferr error
-	if rc.Control(func(fd uintptr) { ferr = f(int(fd)) }) != nil {
-		return os.ErrClosed // the only way Control fails
-	}
-	return ferr
+	err := setWinsize(t.fd, s)
+	t.mu.RUnlock()
+	return err
 }
 
 func setWinsize(fd int, s Size) error {
@@ -211,6 +224,9 @@ func (t *terminal) doClose() error {
 	// exit until their output is read.
 	sid := t.proc.Pid
 	remaining, killErr := t.killAll(sid)
+	t.mu.Lock()
+	t.closed = true
+	t.mu.Unlock()
 	closeErr := t.master.Close()
 
 	deadline := time.Now().Add(closeTimeout)

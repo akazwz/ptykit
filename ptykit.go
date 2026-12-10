@@ -29,10 +29,17 @@ var DefaultSize = Size{Cols: 80, Rows: 24}
 const maxDim = 32767
 
 func (s Size) validate() error {
-	if s.Cols == 0 || s.Rows == 0 || s.Cols > maxDim || s.Rows > maxDim {
-		return fmt.Errorf("ptykit: invalid size %dx%d", s.Cols, s.Rows)
+	// 0 wraps around to the largest value, so one comparison checks both
+	// bounds.
+	if s.Cols-1 >= maxDim || s.Rows-1 >= maxDim {
+		return s.invalid()
 	}
 	return nil
+}
+
+// invalid is apart from validate so that validate inlines.
+func (s Size) invalid() error {
+	return fmt.Errorf("ptykit: invalid size %dx%d", s.Cols, s.Rows)
 }
 
 // Command describes a program to start in a new terminal.
@@ -231,9 +238,17 @@ func (t *Terminal) SetWriteDeadline(d time.Time) error {
 }
 
 // deadlineErr maps internal/poll.ErrFileClosing from os.File deadline methods
-// to os.ErrClosed so errors.Is(err, os.ErrClosed) matches after Close.
+// to os.ErrClosed so errors.Is(err, os.ErrClosed) matches after Close. The
+// check of nil is apart so that it inlines.
 func deadlineErr(err error) error {
-	if err != nil && !errors.Is(err, os.ErrClosed) && err.Error() == "use of closed file" {
+	if err == nil {
+		return nil
+	}
+	return closedErr(err)
+}
+
+func closedErr(err error) error {
+	if !errors.Is(err, os.ErrClosed) && err.Error() == "use of closed file" {
 		return os.ErrClosed
 	}
 	return err
