@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/signal"
 	"strconv"
 	"testing"
 	"time"
@@ -90,6 +91,15 @@ func benchHelper(mode string, args []string) {
 			}
 			unix.Write(1, buf[:n])
 		}
+	case "still":
+		// Waits without handling SIGWINCH, like most programs and the
+		// benchmarks' helper in Rust. Go installs a handler for every
+		// signal, which would make the kernel deliver each resize's
+		// SIGWINCH and the benchmark measure that: about 900 ns of 1.4 µs
+		// on Linux. Ignored, the signal is dropped as it is sent.
+		signal.Ignore(unix.SIGWINCH)
+		os.Stdout.WriteString("ready\n")
+		time.Sleep(time.Hour)
 	case "sink":
 		// Reads its input and discards it, with the terminal raw.
 		makeRaw(0)
@@ -293,9 +303,10 @@ func BenchmarkSetReadDeadline(b *testing.B) {
 	m.report(b)
 }
 
-// BenchmarkResize alternates between two sizes.
+// BenchmarkResize alternates between two sizes, with a program in the
+// terminal that does not handle SIGWINCH.
 func BenchmarkResize(b *testing.B) {
-	term := mustStart(b, helperCommand(b, "sleep"))
+	term := mustStart(b, helperCommand(b, "still"))
 	readUntil(b, term, "ready\r\n")
 	sizes := [2]Size{{Cols: 80, Rows: 24}, {Cols: 120, Rows: 40}}
 	b.ReportAllocs()

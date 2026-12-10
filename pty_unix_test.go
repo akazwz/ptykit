@@ -34,7 +34,7 @@ func platformHelper(mode string, args []string) bool {
 			fmt.Printf("size<%d %d %d %d>\n", ws.Col, ws.Row, ws.Xpixel, ws.Ypixel)
 			<-ch
 		}
-	case "pump", "echo-raw", "sink":
+	case "pump", "echo-raw", "sink", "still":
 		benchHelper(mode, args)
 	case "raw-sleep":
 		makeRaw(0)
