@@ -1,6 +1,7 @@
 package ptykit
 
 import (
+	"runtime"
 	"syscall"
 	"unsafe"
 
@@ -24,9 +25,10 @@ import (
 // of 1, and 1 µs more CPU.
 
 func sysRead(fd int, p []byte) (int, error) {
-	r, _, e := syscall.RawSyscall6(unix.SYS_READ, uintptr(fd), uintptr(unsafe.Pointer(unsafe.SliceData(p))), uintptr(len(p)), 0, 0, 0)
+	r, e := syscall3(unix.SYS_READ, uintptr(fd), uintptr(unsafe.Pointer(unsafe.SliceData(p))), uintptr(len(p)))
+	runtime.KeepAlive(p)
 	if e != 0 {
-		return 0, e
+		return 0, syscall.Errno(e)
 	}
 	n := int(r)
 	if raceEnabled {
@@ -42,9 +44,10 @@ func sysWrite(fd int, p []byte) (int, error) {
 	if raceEnabled {
 		raceReleaseMerge(unsafe.Pointer(&ioSync))
 	}
-	r, _, e := syscall.RawSyscall6(unix.SYS_WRITE, uintptr(fd), uintptr(unsafe.Pointer(unsafe.SliceData(p))), uintptr(len(p)), 0, 0, 0)
+	r, e := syscall3(unix.SYS_WRITE, uintptr(fd), uintptr(unsafe.Pointer(unsafe.SliceData(p))), uintptr(len(p)))
+	runtime.KeepAlive(p)
 	if e != 0 {
-		return 0, e
+		return 0, syscall.Errno(e)
 	}
 	n := int(r)
 	if raceEnabled && n > 0 {
@@ -53,15 +56,8 @@ func sysWrite(fd int, p []byte) (int, error) {
 	return n, nil
 }
 
-func setWinsize(fd int, s Size) error {
-	ws := unix.Winsize{Row: s.Rows, Col: s.Cols, Xpixel: s.XPixel, Ypixel: s.YPixel}
-	_, _, e := syscall.RawSyscall6(unix.SYS_IOCTL, uintptr(fd), unix.TIOCSWINSZ, uintptr(unsafe.Pointer(&ws)), 0, 0, 0)
-	if e != 0 {
-		return e
-	}
-	return nil
+func setWinsize(fd int, ws *unix.Winsize) syscall.Errno {
+	_, e := syscall3(unix.SYS_IOCTL, uintptr(fd), unix.TIOCSWINSZ, uintptr(unsafe.Pointer(ws)))
+	runtime.KeepAlive(ws)
+	return syscall.Errno(e)
 }
-
-// ioSync orders reads after the writes they read, for the race detector, as
-// in x/sys/unix.
-var ioSync int64

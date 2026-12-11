@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -54,13 +55,14 @@ func (m meter) report(b *testing.B) {
 }
 
 // benchHelper runs the programs the benchmarks start in the terminal. They
-// read and write with helperRead and helperWrite, which on Linux are system
-// calls made directly, as the Rust benchmarks' programs make them through
-// libc. Through unix.Read and unix.Write each also costs Go's syscall
-// bookkeeping in the program: in ReadLines that was 3-5% of the time per
-// line, which the benchmark showed as the reader's, and in Echo about 0.15 µs
-// of the round trip. A call that blocks this way keeps the program's P, and
-// the program has nothing else to run.
+// read and write with helperRead and helperWrite, the package's own sysRead
+// and sysWrite: system calls made directly on Linux and libc called directly
+// on macOS, as the Rust benchmarks' programs call libc. Through unix.Read and
+// unix.Write each also costs Go's syscall bookkeeping in the program: on
+// Linux in ReadLines that was 3-5% of the time per line, which the benchmark
+// showed as the reader's, and in Echo about 0.15 µs of the round trip. A call
+// that blocks this way keeps the program's P, and the program has nothing
+// else to run.
 func benchHelper(mode string, args []string) {
 	switch mode {
 	case "pump":
@@ -230,32 +232,48 @@ func BenchmarkEcho(b *testing.B) {
 
 // BenchmarkEchoGoroutines is a keystroke's round trip through latch's shim:
 // the daemon at the other end of a socket, a goroutine taking input off the
-// socket and queueing it for the goroutine that writes the terminal (the
-// shim's queueInput and writeInputLoop), and one reading the terminal and
-// writing its output to the socket.
+// socket, and one reading the terminal and writing its output to the socket.
+// The input goroutine must never wait for the program: it writes what the
+// terminal takes at once (WriteAvailable) and leaves only the rest to a
+// writer goroutine, so a keystroke wakes no other goroutine on its way in,
+// as in Rust's benchmark.
 func BenchmarkEchoGoroutines(b *testing.B) {
 	term := mustStart(b, helperCommand(b, "echo-raw"))
 	readUntil(b, term, "ready")
 	daemon, conn := socketPair(b)
 	defer daemon.Close()
 	defer conn.Close()
-	in := make(chan []byte, 64)
+	// Bytes left to the writer goroutine: what comes later goes after them.
+	var waiting atomic.Int64
+	rest := make(chan []byte, 64)
 	go func() {
-		for p := range in {
+		for p := range rest {
 			if _, err := term.Write(p); err != nil {
 				return
 			}
+			waiting.Add(-int64(len(p)))
 		}
 	}()
 	go func() {
-		defer close(in)
+		defer close(rest)
 		buf := make([]byte, 4096)
 		for {
 			n, err := conn.Read(buf)
 			if err != nil {
 				return
 			}
-			in <- bytes.Clone(buf[:n])
+			input := buf[:n]
+			if waiting.Load() == 0 {
+				w, err := term.WriteAvailable(input)
+				if err != nil {
+					return
+				}
+				input = input[w:]
+			}
+			if len(input) > 0 {
+				waiting.Add(int64(len(input)))
+				rest <- bytes.Clone(input)
+			}
 		}
 	}()
 	go func() {

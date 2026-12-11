@@ -89,8 +89,8 @@ func startIn(c Command, cg *cgroup) (*terminal, error) {
 	}
 	slave := os.NewFile(uintptr(sfd), name)
 	defer slave.Close()
-	if err := setWinsize(sfd, c.Size); err != nil {
-		return fail(StageTerminal, name, err)
+	if e := setWinsize(sfd, winsize(c.Size)); e != 0 {
+		return fail(StageTerminal, name, e)
 	}
 
 	attr := &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
@@ -181,15 +181,25 @@ func readError(err error) error {
 	return err
 }
 
+func winsize(s Size) *unix.Winsize {
+	return &unix.Winsize{Row: s.Rows, Col: s.Cols, Xpixel: s.XPixel, Ypixel: s.YPixel}
+}
+
 func (t *terminal) resize(s Size) error {
+	if err := s.validate(); err != nil {
+		return err
+	}
 	t.mu.RLock()
 	if t.closed {
 		t.mu.RUnlock()
 		return os.ErrClosed
 	}
-	err := setWinsize(t.fd, s)
+	e := setWinsize(t.fd, winsize(s))
 	t.mu.RUnlock()
-	return err
+	if e != 0 {
+		return e
+	}
+	return nil
 }
 
 func (t *terminal) close() error {

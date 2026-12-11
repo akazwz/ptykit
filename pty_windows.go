@@ -28,7 +28,8 @@ var procPeekNamedPipe = windows.NewLazySystemDLL("kernel32.dll").NewProc("PeekNa
 
 type terminal struct {
 	api     *conptyAPI
-	in, out *os.File // overlapped pipes
+	in, out *os.File   // overlapped pipes
+	wmu     sync.Mutex // held by write, so that writeAvailable goes after it
 	job     windows.Handle
 	process windows.Handle
 	id      uint32
@@ -298,7 +299,36 @@ func (t *terminal) read(p []byte) (int, error) {
 	return n, err
 }
 
-func (t *terminal) write(p []byte) (int, error) { return t.in.Write(p) }
+func (t *terminal) write(p []byte) (int, error) {
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
+	return t.in.Write(p)
+}
+
+func (t *terminal) writeAvailable(p []byte) (int, error) {
+	rc, err := t.in.SyscallConn()
+	if err != nil {
+		return 0, err
+	}
+	if !t.wmu.TryLock() {
+		// A Write in progress has yet to write the rest of its input.
+		if rc.Control(func(uintptr) {}) != nil {
+			return 0, os.ErrClosed
+		}
+		return 0, nil
+	}
+	defer t.wmu.Unlock()
+	var n int
+	var werr error
+	if rc.Control(func(fd uintptr) {
+		if len(p) > 0 {
+			n, werr = transferNow(windows.Handle(fd), p, true)
+		}
+	}) != nil {
+		return 0, os.ErrClosed
+	}
+	return n, werr
+}
 
 func (t *terminal) setReadDeadline(d time.Time) error  { return t.out.SetReadDeadline(d) }
 func (t *terminal) setWriteDeadline(d time.Time) error { return t.in.SetWriteDeadline(d) }
@@ -340,23 +370,28 @@ func (t *terminal) readAvailable(p []byte) (int, error) {
 	p = p[:min(len(p), 64<<10)]
 	var n int
 	var rerr error
-	if rc.Control(func(fd uintptr) { n, rerr = readOverlapped(windows.Handle(fd), p) }) != nil {
+	if rc.Control(func(fd uintptr) { n, rerr = transferNow(windows.Handle(fd), p, false) }) != nil {
 		return 0, os.ErrClosed
 	}
 	return n, rerr
 }
 
-// readOverlapped reads data that is already in the pipe, ignoring deadlines. If
-// another reader took the data first, it returns 0.
-func readOverlapped(h windows.Handle, p []byte) (int, error) {
+// transferNow reads what the pipe h has, or writes what it takes, now,
+// ignoring deadlines: an operation that does not complete at once is
+// cancelled. It returns 0 when nothing moved: another reader took the data
+// first, or the pipe is full.
+func transferNow(h windows.Handle, p []byte, write bool) (int, error) {
 	ev, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer windows.CloseHandle(ev)
-	// The system may write to these until the operation ends, so they must not
+	// The system may use these until the operation ends, so they must not
 	// be on the stack, which can move.
 	buf := make([]byte, len(p))
+	if write {
+		copy(buf, p)
+	}
 	o := new(windows.Overlapped)
 	var pin runtime.Pinner
 	defer pin.Unpin()
@@ -369,7 +404,11 @@ func readOverlapped(h windows.Handle, p []byte) (int, error) {
 	// The count comes from GetOverlappedResult, but done must not be nil:
 	// x/sys dereferences it in race builds.
 	var done uint32
-	err = windows.ReadFile(h, buf, &done, o)
+	if write {
+		err = windows.WriteFile(h, buf, &done, o)
+	} else {
+		err = windows.ReadFile(h, buf, &done, o)
+	}
 	if err == nil || err == windows.ERROR_IO_PENDING {
 		err = windows.GetOverlappedResult(h, o, &n, false)
 		if err == windows.ERROR_IO_INCOMPLETE {
@@ -377,18 +416,34 @@ func readOverlapped(h windows.Handle, p []byte) (int, error) {
 			err = windows.GetOverlappedResult(h, o, &n, true)
 		}
 	}
+	op := "read"
+	if write {
+		op = "write"
+	}
 	switch err {
 	case nil:
+		if write {
+			return int(n), nil
+		}
 		return copy(p, buf[:n]), nil
 	case windows.ERROR_OPERATION_ABORTED:
+		// A cancelled write may have moved part of its buffer first.
+		if write {
+			return int(n), nil
+		}
 		return 0, nil
 	case windows.ERROR_BROKEN_PIPE:
-		return 0, io.EOF
+		if !write {
+			return 0, io.EOF
+		}
 	}
-	return 0, &os.PathError{Op: "read", Path: "conpty", Err: err}
+	return 0, &os.PathError{Op: op, Path: "conpty", Err: err}
 }
 
 func (t *terminal) resize(s Size) error {
+	if err := s.validate(); err != nil {
+		return err
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.hpc == 0 {

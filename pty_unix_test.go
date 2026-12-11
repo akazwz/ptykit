@@ -176,6 +176,12 @@ func TestWriteBlocks(t *testing.T) {
 	})
 }
 
+func TestWriteAvailableDoesNotWait(t *testing.T) {
+	term := mustStart(t, helperCommand(t, "raw-sleep"))
+	readUntil(t, term, "ready")
+	writeAvailableUntilFull(t, term)
+}
+
 // TestWriteEndsWhenNoneCanRead is a Write waiting for room when the program
 // dies: no process has the terminal open, so it fails rather than waiting
 // for nothing.

@@ -225,6 +225,22 @@ func (t *Terminal) ReadAvailable(p []byte) (int, error) { return t.impl.readAvai
 // Write that would wait fails with an error wrapping syscall.EIO.
 func (t *Terminal) Write(p []byte) (int, error) { return t.impl.write(p) }
 
+// WriteAvailable writes what the terminal takes now, without waiting. It
+// returns how much it wrote, which may be less than len(p), and 0 with a nil
+// error when the terminal takes nothing now. That includes while a Write is
+// in progress in another goroutine, so that nothing written here goes before
+// the rest of that Write. It ignores the write deadline.
+//
+// A goroutine that must never wait for the program, such as one taking input
+// off a connection, writes with it and leaves only what the terminal did not
+// take to a goroutine that waits in Write. Input then reaches the program
+// without waking another goroutine.
+//
+// On macOS and Linux it writes as much as there is room for. On Windows the
+// pipe to the console host takes a write whole or not at all, so a p larger
+// than the room left is not taken until the host has read enough.
+func (t *Terminal) WriteAvailable(p []byte) (int, error) { return t.impl.writeAvailable(p) }
+
 // SetReadDeadline sets the time after which Read fails, including a Read in
 // progress. The zero time means no deadline.
 func (t *Terminal) SetReadDeadline(d time.Time) error {
@@ -256,12 +272,7 @@ func closedErr(err error) error {
 }
 
 // Resize changes the size and notifies the program.
-func (t *Terminal) Resize(s Size) error {
-	if err := s.validate(); err != nil {
-		return err
-	}
-	return t.impl.resize(s)
-}
+func (t *Terminal) Resize(s Size) error { return t.impl.resize(s) }
 
 // Pid returns the process ID of the program.
 func (t *Terminal) Pid() int { return t.impl.pid() }

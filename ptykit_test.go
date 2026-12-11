@@ -325,6 +325,60 @@ func TestReadAvailable(t *testing.T) {
 	readUntil(t, term, "got<pong>")
 }
 
+func TestWriteAvailable(t *testing.T) {
+	term := mustStart(t, helperCommand(t, "echo"))
+	readUntil(t, term, "ready")
+	// An expired deadline must not matter.
+	term.SetWriteDeadline(time.Now().Add(-time.Second))
+	if n, err := term.WriteAvailable([]byte("ping\r")); n != 5 || err != nil {
+		t.Fatalf("WriteAvailable = %d, %v", n, err)
+	}
+	readUntil(t, term, "got<ping>")
+	if n, err := term.WriteAvailable(nil); n != 0 || err != nil {
+		t.Errorf("WriteAvailable(nil) = %d, %v", n, err)
+	}
+}
+
+// writeAvailableUntilFull writes to a program that reads no input with
+// WriteAvailable until the terminal takes nothing, and fails if a call
+// waits.
+func writeAvailableUntilFull(t *testing.T, term *Terminal) {
+	chunk := bytes.Repeat([]byte("x"), 4096)
+	total := 0
+	for end := time.Now().Add(10 * time.Second); ; {
+		start := time.Now()
+		n, err := term.WriteAvailable(chunk)
+		if d := time.Since(start); d > time.Second {
+			t.Fatalf("WriteAvailable took %v", d)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n == 0 {
+			break
+		}
+		total += n
+		if time.Now().After(end) {
+			t.Fatalf("the terminal still takes input after %d bytes", total)
+		}
+	}
+	if total == 0 {
+		t.Fatal("the terminal took nothing")
+	}
+	// A Write in progress keeps it from writing: what it writes would go
+	// before the rest of that Write. The Write is large enough to be still
+	// in progress on Windows too, where the console host goes on reading
+	// some input.
+	errc := make(chan error, 1)
+	go func() { _, err := term.Write(bytes.Repeat([]byte("x"), 64<<20)); errc <- err }()
+	time.Sleep(100 * time.Millisecond)
+	if n, err := term.WriteAvailable(chunk); n != 0 || err != nil {
+		t.Errorf("WriteAvailable during a Write = %d, %v", n, err)
+	}
+	within(t, 10*time.Second, "Close", func() { term.Close() })
+	within(t, 5*time.Second, "Write", func() { <-errc })
+}
+
 func TestReadAvailableEOF(t *testing.T) {
 	term := mustStart(t, helperCommand(t, "exit", "0"))
 	buf := make([]byte, 4096)
@@ -390,15 +444,19 @@ func TestUseAfterClose(t *testing.T) {
 	_, aerr := term.ReadAvailable(b)
 	_, anerr := term.ReadAvailable(nil)
 	_, werr := term.Write(b)
+	_, waerr := term.WriteAvailable(b)
+	_, wanerr := term.WriteAvailable(nil)
 	for what, err := range map[string]error{
-		"Read":             rerr,
-		"Read(nil)":        rnerr,
-		"ReadAvailable":    aerr,
-		"ReadAvailable(0)": anerr,
-		"Write":            werr,
-		"SetReadDeadline":  term.SetReadDeadline(time.Now()),
-		"SetWriteDeadline": term.SetWriteDeadline(time.Now()),
-		"Resize":           term.Resize(DefaultSize),
+		"Read":              rerr,
+		"Read(nil)":         rnerr,
+		"ReadAvailable":     aerr,
+		"ReadAvailable(0)":  anerr,
+		"Write":             werr,
+		"WriteAvailable":    waerr,
+		"WriteAvailable(0)": wanerr,
+		"SetReadDeadline":   term.SetReadDeadline(time.Now()),
+		"SetWriteDeadline":  term.SetWriteDeadline(time.Now()),
+		"Resize":            term.Resize(DefaultSize),
 	} {
 		if !errors.Is(err, os.ErrClosed) {
 			t.Errorf("%s = %v, want os.ErrClosed", what, err)

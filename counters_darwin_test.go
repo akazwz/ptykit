@@ -35,5 +35,5 @@ func processCounters() (c counters) {
 	return counters{syscalls: int64(ti.syscallsUnix), mach: int64(ti.syscallsMach), csw: int64(ti.csw)}
 }
 
-func helperRead(fd int, p []byte) (int, error)  { return unix.Read(fd, p) }
-func helperWrite(fd int, p []byte) (int, error) { return unix.Write(fd, p) }
+func helperRead(fd int, p []byte) (int, error)  { return sysRead(fd, p) }
+func helperWrite(fd int, p []byte) (int, error) { return sysWrite(fd, p) }

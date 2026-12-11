@@ -3,10 +3,7 @@ package ptykit
 import (
 	"bytes"
 	"errors"
-	"fmt"
-	"os"
 	"syscall"
-	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -112,35 +109,3 @@ func openCgroup(path string) (*cgroup, error) {
 func (*cgroup) apply(*syscall.SysProcAttr) {}
 func (*cgroup) kill() (int, error)         { return 0, nil }
 func (*cgroup) close()                     {}
-
-// waiter is the master as an os.File in Go's netpoller, which Read and Write
-// wait in. It owns fd: closing it closes fd.
-type waiter struct {
-	master *os.File
-}
-
-// openWaiter closes fd if it fails.
-func (t *terminal) openWaiter() error {
-	t.master = os.NewFile(uintptr(t.fd), masterName)
-	if err := t.master.SetDeadline(time.Time{}); err != nil {
-		t.master.Close()
-		return fmt.Errorf("terminal is not pollable: %w", err)
-	}
-	return nil
-}
-
-// closeWaiter ends the reads and writes in progress and closes fd.
-func (t *terminal) closeWaiter() error { return t.master.Close() }
-
-func (t *terminal) read(p []byte) (int, error) {
-	n, err := t.master.Read(p)
-	if err != nil {
-		err = readError(err)
-	}
-	return n, err
-}
-
-func (t *terminal) write(p []byte) (int, error) { return t.master.Write(p) }
-
-func (t *terminal) setReadDeadline(d time.Time) error  { return t.master.SetReadDeadline(d) }
-func (t *terminal) setWriteDeadline(d time.Time) error { return t.master.SetWriteDeadline(d) }

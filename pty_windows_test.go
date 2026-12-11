@@ -111,6 +111,12 @@ func TestWriteBlocks(t *testing.T) {
 	within(t, 5*time.Second, "Write", func() { <-errc })
 }
 
+func TestWriteAvailableDoesNotWait(t *testing.T) {
+	// Nobody reads output, so the console host eventually stops reading input.
+	term := mustStart(t, helperCommand(t, "flood"))
+	writeAvailableUntilFull(t, term)
+}
+
 func TestCgroupUnsupported(t *testing.T) {
 	c := helperCommand(t, "exit", "0")
 	c.Cgroup = t.TempDir()
