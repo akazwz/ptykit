@@ -40,6 +40,12 @@ func platformHelper(mode string, args []string) bool {
 		makeRaw(0)
 		fmt.Print("ready")
 		time.Sleep(time.Hour)
+	case "raw-later":
+		makeRaw(0)
+		fmt.Print("ready")
+		time.Sleep(time.Second)
+		fmt.Print("late")
+		time.Sleep(time.Hour)
 	case "ignore":
 		signal.Ignore(unix.SIGHUP, unix.SIGTERM, unix.SIGINT)
 		fmt.Println("ready")
@@ -204,8 +210,94 @@ func TestWriteEndsWhenNoneCanRead(t *testing.T) {
 	})
 }
 
+// TestAReadDeadlineIsNotLeftForTheNext: on macOS a Read waits in the file a
+// Write waiting for room waits in, and it stays open when the Read ends at
+// its deadline. The next Read, with no deadline, waits for what comes.
+func TestAReadDeadlineIsNotLeftForTheNext(t *testing.T) {
+	term := mustStart(t, helperCommand(t, "raw-later"))
+	readUntil(t, term, "ready")
+	go term.Write(make([]byte, 1<<20)) // the program reads none of it
+	time.Sleep(100 * time.Millisecond)
+	buf := make([]byte, 64)
+	term.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+	if _, err := term.Read(buf); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("Read past its deadline = %v", err)
+	}
+	term.SetReadDeadline(time.Time{})
+	if n, err := term.Read(buf); err != nil || string(buf[:n]) != "late" {
+		t.Fatalf("Read without a deadline = %q, %v; want \"late\"", buf[:n], err)
+	}
+}
+
 // TestDeadlineSetWhileNoneWaits sets deadlines while no call waits, and then
 // starts the call: one already past fails it at once, even with output or
+// TestTheMasterIsWatchedOnlyWhileReadsWait: a Read that waits for input
+// watches the master; on macOS a Read that finds input there without
+// waiting, a deadline already past set while no Read is in progress (a reader that
+// pauses), and a Read that ends at its deadline leave it unwatched, so a
+// program writing meanwhile wakes nothing. A Read of an unwatched master
+// reads what came.
+func TestTheMasterIsWatchedOnlyWhileReadsWait(t *testing.T) {
+	term := mustStart(t, helperCommand(t, "echo-raw"))
+	readUntil(t, term, "ready")
+	watched := func() bool { return term.impl.rdl.watchingNow() }
+	buf := make([]byte, 64)
+	read := func(want string) {
+		t.Helper()
+		if n, err := term.Read(buf); err != nil || string(buf[:n]) != want {
+			t.Fatalf("Read = %q, %v; want %q", buf[:n], err, want)
+		}
+	}
+	waitFor := func(s string) {
+		t.Helper()
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			term.Write([]byte(s))
+		}()
+		read(s)
+		if !watched() {
+			t.Errorf("unwatched after a Read that waited for %q", s)
+		}
+	}
+	findThere := func(s string) {
+		t.Helper()
+		if _, err := term.Write([]byte(s)); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(100 * time.Millisecond) // the echo is there to read
+	}
+
+	waitFor("zero")
+	findThere("one")
+	read("one")
+	if watched() == unwatchWhenFound {
+		t.Errorf("watched = %v after a Read that found input there", watched())
+	}
+
+	waitFor("two")
+	term.SetReadDeadline(time.Now())
+	if watched() {
+		t.Error("watched with the reader paused")
+	}
+	findThere("three")
+	term.SetReadDeadline(time.Time{})
+	read("three")
+	if watched() {
+		t.Error("watched by a Read after the pause")
+	}
+
+	waitFor("four")
+	term.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
+	if _, err := term.Read(buf); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("Read past its deadline = %v", err)
+	}
+	if watched() {
+		t.Error("watched after a Read that ended at its deadline")
+	}
+	term.SetReadDeadline(time.Time{})
+	waitFor("five")
+}
+
 // room there, and one ahead ends its wait.
 func TestDeadlineSetWhileNoneWaits(t *testing.T) {
 	term := mustStart(t, helperCommand(t, "echo-raw"))

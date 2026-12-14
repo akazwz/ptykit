@@ -20,12 +20,28 @@ import (
 // on the master made directly (sysRead, sysWrite). Waiting this way, rather
 // than in a system call of the goroutine's own, lets the thread run whatever
 // else is ready meanwhile; see waiter_linux.go for what the alternatives cost.
+//
+// The master is watched for input only while reads may wait for it: a
+// program that writes while nobody reads would otherwise wake the netpoller
+// for every write, a line at a time under seq. A Read that ends at its
+// deadline, a deadline already past set while no Read is in progress (the
+// reader pauses), and on macOS a Read that finds input there without
+// waiting (unwatchWhenFound: the reader is busy until its next Read) leave
+// it unwatched (unwatchRead); the next Read that finds nothing to read
+// watches it again (watchRead). A Read of an unwatched master that finds
+// input reads it straight away, and one that waits for each input (a key's
+// echo) keeps it watched.
 type waiter struct {
 	// in is what a read waits on and out what a write waits on; they may be
-	// the same file (waitFiles).
+	// the same file, and may be made only when needed (waitFiles).
 	in, out         *os.File
 	inConn, outConn syscall.RawConn
 	rdl, wdl        deadline // of in and out
+
+	// rdl's watching is whether the master is watched for input. It changes
+	// under rmu, with fmu held for the files it opens and closes.
+	fmu     sync.Mutex
+	fclosed bool // Close has begun: no more files are opened
 
 	// A Read hands its buffer to tryRead through these, under rmu, so that
 	// it does not allocate a closure each time.
@@ -33,39 +49,26 @@ type waiter struct {
 	rbuf    []byte
 	rn      int
 	rerr    error
-	rwait   bool // the Read has set rdl.waiting
+	rwait   bool // the Read has set rdl's waiting
 	tryRead func(uintptr) bool
 
 	wmu      sync.Mutex
 	wbuf     []byte
 	wn       int
 	werr     error
-	wwait    bool // the Write has set wdl.waiting
+	wwait    bool // the Write has set wdl's waiting
 	armed    bool // out waits for room (arm)
 	tryWrite func(uintptr) bool
 }
 
 // openWaiter closes fd if it fails.
 func (t *terminal) openWaiter() error {
-	in, out, err := waitFiles(t.fd)
-	if err != nil {
+	if err := t.openWaitFiles(); err != nil {
 		unix.Close(t.fd)
 		return err
 	}
-	inConn, err := in.SyscallConn()
-	if err == nil {
-		t.outConn, err = out.SyscallConn()
-	}
-	if err != nil {
-		in.Close()
-		if out != in {
-			out.Close()
-		}
-		unix.Close(t.fd)
-		return err
-	}
-	t.in, t.inConn, t.out = in, inConn, out
-	t.rdl.f, t.wdl.f = in, out
+	t.rdl.flags.Or(watching)
+	t.rdl.reader = t
 	t.wdl.write = writeWaitsWritable
 	t.rdl.base = time.Now()
 	t.wdl.base = t.rdl.base
@@ -89,9 +92,16 @@ func pollable(fd int, name string) (*os.File, error) {
 func (t *terminal) closeWaiter() error {
 	t.rdl.close()
 	t.wdl.close()
-	err := t.in.Close()
-	if t.out != t.in {
-		err = errors.Join(err, t.out.Close())
+	t.fmu.Lock()
+	t.fclosed = true
+	in, out := t.in, t.out
+	t.fmu.Unlock()
+	var err error
+	if in != nil {
+		err = in.Close()
+	}
+	if out != nil && out != in {
+		err = errors.Join(err, out.Close())
 	}
 	if cerr := unix.Close(t.fd); cerr != nil {
 		err = errors.Join(err, &os.PathError{Op: "close", Path: masterName, Err: cerr})
@@ -104,20 +114,87 @@ func (t *terminal) read(p []byte) (int, error) {
 		return 0, t.emptyIO("read")
 	}
 	t.rmu.Lock()
+	if !t.rdl.watchingNow() {
+		if t.rdl.state.Load() == 0 {
+			// Without a deadline there is nothing to check first: what
+			// is there is read without watching the master.
+			n, err, wait := t.readNow(p)
+			if !wait {
+				t.rmu.Unlock()
+				return n, err
+			}
+		}
+		if err := t.watchRead(); err != nil {
+			t.rmu.Unlock()
+			return 0, &os.PathError{Op: "read", Path: masterName, Err: err}
+		}
+	}
 	t.rdl.apply()
 	t.rbuf = p
 	err := t.inConn.Read(t.tryRead)
+	waited := t.rwait
 	if t.rwait {
 		t.rwait = false
-		t.rdl.waiting.Store(false)
+		t.rdl.flags.And(^waiting)
 	}
 	n, rerr := t.rn, t.rerr
 	t.rbuf, t.rerr = nil, nil
+	if err != nil && errors.Is(err, os.ErrDeadlineExceeded) || unwatchWhenFound && err == nil && rerr == nil && !waited {
+		t.unwatchRead()
+	}
 	t.rmu.Unlock()
 	if err != nil {
 		return 0, waitError("read", err)
 	}
 	return n, rerr
+}
+
+// readNow reads what is there, and reports wait if there is nothing.
+func (t *terminal) readNow(p []byte) (n int, err error, wait bool) {
+	t.mu.RLock()
+	if t.closed {
+		t.mu.RUnlock()
+		return 0, &os.PathError{Op: "read", Path: masterName, Err: os.ErrClosed}, false
+	}
+	n, err = sysRead(t.fd, p)
+	for err == unix.EINTR {
+		n, err = sysRead(t.fd, p)
+	}
+	t.mu.RUnlock()
+	switch {
+	case err == unix.EAGAIN:
+		return 0, nil, true
+	case err != nil:
+		return 0, readError(&os.PathError{Op: "read", Path: masterName, Err: err}), false
+	case n == 0:
+		return 0, io.EOF, false
+	}
+	return n, nil, false
+}
+
+// watchRead watches the master for input, under rmu.
+func (t *terminal) watchRead() error {
+	t.fmu.Lock()
+	defer t.fmu.Unlock()
+	if t.fclosed {
+		return os.ErrClosed
+	}
+	if err := t.watchInput(); err != nil {
+		return err
+	}
+	t.rdl.flags.Or(watching)
+	return nil
+}
+
+// unwatchRead stops watching the master for input, under rmu.
+func (t *terminal) unwatchRead() {
+	t.fmu.Lock()
+	defer t.fmu.Unlock()
+	if t.fclosed || !t.rdl.watchingNow() {
+		return
+	}
+	t.unwatchInput()
+	t.rdl.flags.And(^watching)
 }
 
 // readOnce reads into rbuf, and reports false if there is nothing to read.
@@ -159,18 +236,22 @@ func (t *terminal) write(p []byte) (int, error) {
 		}
 		nn = n
 	}
+	if err := t.openOut(); err != nil {
+		return nn, &os.PathError{Op: "write", Path: masterName, Err: err}
+	}
 	t.wdl.apply()
 	t.wbuf, t.wn = p[nn:], nn
 	err := waitWrite(t.outConn, t.tryWrite)
 	if t.wwait {
 		t.wwait = false
-		t.wdl.waiting.Store(false)
+		t.wdl.flags.And(^waiting)
 	}
 	if t.armed && err != nil && errors.Is(err, os.ErrDeadlineExceeded) {
 		// The wait ended at a deadline: let go of the master. After Close
 		// out is gone and there is nothing to let go of.
 		t.outConn.Control(func(ep uintptr) { t.disarm(int(ep)) })
 	}
+	t.closeOut()
 	n, werr := t.wn, t.werr
 	t.wbuf, t.werr = nil, nil
 	if err != nil {
@@ -299,7 +380,19 @@ func waitError(op string, err error) error {
 	return &os.PathError{Op: op, Path: masterName, Err: err}
 }
 
-func (t *terminal) setReadDeadline(d time.Time) error  { return t.rdl.set(d) }
+func (t *terminal) setReadDeadline(d time.Time) error { return t.rdl.set(d) }
+
+// pausedRead is called when a read deadline of state st (stateOf) is set
+// while the master is watched for input and no Read waits. One already past
+// stops watching it: the caller is not reading (waiter). A Read about to
+// start, or ending, stops it as it ends at the deadline.
+func (t *terminal) pausedRead(st uint64) {
+	if st <= t.rdl.stateOf(time.Now()) && t.rmu.TryLock() {
+		t.unwatchRead()
+		t.rmu.Unlock()
+	}
+}
+
 func (t *terminal) setWriteDeadline(d time.Time) error { return t.wdl.set(d) }
 
 // deadline is the deadline of in or out. It reaches the netpoller only when a
@@ -313,20 +406,35 @@ func (t *terminal) setWriteDeadline(d time.Time) error { return t.wdl.set(d) }
 // and then looks at waiting, so that at least one of them sees the other and
 // the netpoller gets the deadline before the call waits.
 type deadline struct {
-	f     *os.File
-	write bool // f waits for room, and the deadline is its write deadline
+	f     *os.File // nil while there is none to wait in (attach)
+	write bool     // f waits for room, and the deadline is its write deadline
 	// base is when the terminal started, with its monotonic clock reading:
 	// the deadline is kept as the time from base to it.
-	base    time.Time
-	state   atomic.Uint64 // see stateOf, and ended
-	given   atomic.Uint64 // the state f has; changed under mu
-	waiting atomic.Bool   // a call waits in f, or is about to
+	base  time.Time
+	state atomic.Uint64 // see stateOf, and ended
+	given atomic.Uint64 // the state f has; changed under mu
+	// flags: waiting, a call waits in f or is about to; and for reads,
+	// watching. One word, so that setting a deadline looks at both at once.
+	flags atomic.Uint32
 
 	mu sync.Mutex
+
+	// reader is the terminal whose reads this is the deadline of, told of
+	// deadlines set while it watches the master for input (watching,
+	// pausedRead). Last, so that the words above keep their places.
+	reader *terminal
 }
 
 // ended is added to the state once Close has begun.
 const ended = 1
+
+// The flags of a deadline.
+const (
+	waiting  uint32 = 1 << iota // a call waits in f, or is about to
+	watching                    // the master is watched for input (waiter)
+)
+
+func (d *deadline) watchingNow() bool { return d.flags.Load()&watching != 0 }
 
 // stateOf returns the state of a deadline of at: 0 for none, or 2 more than
 // twice the nanoseconds from base to at, at least 0.
@@ -357,10 +465,19 @@ func (d *deadline) set(at time.Time) error {
 			break
 		}
 	}
-	if d.waiting.Load() {
+	flags := d.flags.Load()
+	if flags == 0 {
+		return nil
+	}
+	if flags&waiting != 0 {
+		// A Read that ends at the deadline stops watching the master
+		// itself.
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		return d.applyLocked()
+	}
+	if st != 0 && flags&watching != 0 {
+		d.reader.pausedRead(st)
 	}
 	return nil
 }
@@ -377,13 +494,13 @@ func (d *deadline) apply() {
 
 // wait is called by a call about to wait in f.
 func (d *deadline) wait() {
-	d.waiting.Store(true)
+	d.flags.Or(waiting)
 	d.apply()
 }
 
 func (d *deadline) applyLocked() error {
 	st := d.state.Load()
-	if st&ended != 0 || st == d.given.Load() {
+	if st&ended != 0 || st == d.given.Load() || d.f == nil {
 		return nil
 	}
 	d.given.Store(st)
@@ -395,6 +512,32 @@ func (d *deadline) applyLocked() error {
 		return d.f.SetWriteDeadline(at)
 	}
 	return d.f.SetReadDeadline(at)
+}
+
+// attach makes f, which has no deadline of this direction, the file to wait
+// in, or none.
+func (d *deadline) attach(f *os.File) {
+	d.mu.Lock()
+	d.f = f
+	d.given.Store(0)
+	d.mu.Unlock()
+}
+
+// detach leaves no file to wait in. f is kept open when the other direction
+// waits in it too (macOS), and is then left without this direction's
+// deadline, so that it has none when it is attached again.
+func (d *deadline) detach(kept bool) {
+	d.mu.Lock()
+	if kept && d.given.Load() != 0 && d.f != nil {
+		if d.write {
+			d.f.SetWriteDeadline(time.Time{})
+		} else {
+			d.f.SetReadDeadline(time.Time{})
+		}
+	}
+	d.f = nil
+	d.given.Store(0)
+	d.mu.Unlock()
 }
 
 func (d *deadline) close() {

@@ -57,6 +57,10 @@ ReadLinesNoAvail、ReadLinesWorkNoAvail 的改后比改前在前一轮 10 轮（
 - **截止时间不急着交给运行时，设置只做一次 CAS（`deadline`）**：SetReadDeadline 只记下时间，有调用要在 netpoller 里等、或正在等时才交给 `os.File`；shim 暂停、恢复读协程那样设了又清、中间没人等的截止时间，不进运行时。时间存成相对终端启动时（带单调时钟读数）的纳秒数，和“已关闭”放在同一个 64 位原子字里，设置就是一次比较交换，不加锁。Linux 上 SetReadDeadline 从 187 ns 降到 73 ns，Rust 是 89 ns。这个基准每次还调一次 `time.Now()`：Go 的 `time.Time` 同时读墙钟和单调时钟，Linux 上 41.5 ns，Rust 的 `Instant::now()` 只读单调时钟，19.9 ns；ptykit 自己的部分比 Rust 省得多，抵掉了这 21.6 ns。
 - **`Terminal.WriteAvailable`：写下终端此刻收得下的，从不等待**，和 Rust 的 `write_available` 一样：有 Write 正在进行时什么都不写（否则会插到那次 Write 剩下的部分前面），不管写截止时间。从连接上取输入的协程用它直接写，只把没写进去的交给在 Write 里等的写协程，一个按键进终端不用叫醒另一个协程。Windows 上照 Rust 的做法发一个 overlapped `WriteFile`，没立刻完成就取消（事件句柄最低位置 1，完成通知不进运行时的完成端口），连接控制台宿主的管道一次写要么全收、要么不收。EchoGoroutines（shim 的结构）以前每个按键都经 channel 交给写协程，Rust 的基准早就是这样写的；两边做同一件事之后，Linux 上 23.87 → 21.11 µs，每次往返的上下文切换从 2.4 次降到 1.5 次，比 Rust（23.79 µs、4.0 次）快 11%；macOS 上 17.39 → 15.54 µs。latch 的 shim 改用它之后才有这个收益（`queueInput`）。
 - **没有写截止时间时直接写**：只有写不下才进 netpoller 等。
+- **只在读可能要等时才让 netpoller 看着 master 的输入（`waiter_unix.go` 的 `watchRead`、`unwatchRead`）**：netpoller 看着 master 时，程序每写一次都叫醒一个等在 netpoller 里的线程，不管有没有人在读；读的一方忙着处理上一块时（latch 的 shim 把读到的发给服务端），seq 下就是每行叫醒一次。所以读到截止时间、读者暂停（没有 Read 在进行时设一个已经过去的截止时间，shim 就是这样暂停读的）时不再看着它；macOS 上一次不用等就读到输入的 Read 也不再看着它（`unwatchWhenFound`）。不看着时 Read 先直接读，读到 EAGAIN 才重新看着、在 netpoller 里等，所以一直跟不上程序的读者从不进 netpoller，每个输入都要等的读者（等回显）一直看着。macOS 上“看着”就是 netpoller 里有一个 master 的 dup，不看着时关掉它；Write 要等空间时也用这一个，没有就建一个，等完、读也不看着了才关；一方放下它而另一方还在用时，清掉这一方的截止时间（`deadline.detach`，`TestAReadDeadlineIsNotLeftForTheNext`）。Linux 上是内层 epoll 里的 master 在 `EPOLLIN` 和 0 之间改（`EPOLL_CTL_MOD`）。
+  - 2026-12-14，改前是 `ddda6cb`，交替 10 轮。macOS（m1pro）：ReadLines −3.0%、ReadLinesNoAvail −3.8%、ReadLinesWork −1.4%、ReadLinesWorkNoAvail −1.5%、ReadBulk −2.3%（p 都是 0.00）；Echo、EchoGoroutines、SetReadDeadline、Resize 在噪声内；WriteKey +0.5%（p 0.04，这一项本来是双稳态的，见下文；同样的写路径在前一次 10 轮里是 −0.3%，p 0.31）；ReadAvailableEmpty +1.0%（p 0.01），它的代码没有改动，两份二进制里它一样大，基准循环和 libc 的 read 跳板的对齐不同。Linux（wuyu-ngb-01，核 40–43）：除 SetReadDeadline 外都在噪声内；SetReadDeadline 72.9 → 73.3 ns（+0.5%，p 0.00），快路径和改前的指令一样（`deadline.set` 先看一个原子字，没有 Read 在等、也没有看着时直接返回），同一轮里没有改动的 ReadAvailableEmpty 也 +0.8%（p 0.05），按二进制布局的差别看。
+  - latch 的 shim 上（m1pro，`bench_server`，交替 3 轮）：`cat` 87.6 → 124.8 MB/s，每 MB 的 CPU 21.9 → 14.2 ms，耗能 42.6 → 31.6 mJ；seq、按键回显不变。
+  - EchoGoroutines 在另一次 10 轮里是 +1.2%（p 0.01），其余几次是 0.0%（p 0.60）、−0.6%（15 轮，p 0.01）、−0.5%（p 0.57）；改后的中位数每次都是 15.5–15.7 µs，变的是改前（15.43–15.61 µs），按这个基准自己的波动看。
 - **基准里终端中的程序也直接做系统调用（`bench_unix_test.go` 的 `helperRead`、`helperWrite`，就是本包的 `sysRead`、`sysWrite`）**：Rust 基准的帮助程序直接调 libc 读写，Go 的经 `unix.Read`、`unix.Write` 时多了调度器的记账，Linux 上 ReadLines 每行多 3–5%，记在了读的一方头上。macOS 上以前还没有改过来。
 - **程序退出后，等着写的 Write 返回 EIO（修 bug）**：Linux 上没有进程再打开终端时，写 master 照样成功，直到缓冲区满，之后每次写都是 EAGAIN，而且每次都叫醒等空间的写者。以前这样的 Write 会一直空转、占满一个核，直到 Close。现在等之前先看 master 是否已挂断（`poll` 的 POLLHUP），挂断就返回 EIO，和 macOS 一样（macOS 上写本来就返回 EIO）。`TestWriteEndsWhenNoneCanRead` 钉住它。
 
@@ -78,7 +82,10 @@ Linux 的数字是宁波 wuyu-ngb-01 核 40–43 上交替跑的中位数，macO
 | `GOMAXPROCS` 1、2、4 | Echo 不变 | |
 | macOS：只放 master 的 kqueue 放进 netpoller（Linux 的做法） | kqueue 描述符加 `EVFILT_WRITE` 返回 EINVAL，`os.File` 报 “file type does not support deadline” | 做不到：运行时对每个描述符都同时登记可读和可写 |
 | macOS：只登记 master 的可读（`EVFILT_READ`） | | 做不到：`runtime.netpollopen` 固定登记两者（`EV_CLEAR`，伴随描述符一生），没有公开接口 |
-| macOS：只在有读要等时才把 master 的 dup 放进 netpoller，等完就关 | 按计数放弃，没有计时 | 每次停放多 dup、`kevent` 登记、close 三次系统调用；Echo 每次往返都要停放，每次操作的系统调用从 4.1 次变成约 7 次 |
+| macOS：只在有读要等时才把 master 的 dup 放进 netpoller，等完就关 | Echo 7.74 → 8.69 µs（+12%），EchoGoroutines +13% | 每次停放多 dup、`kevent` 登记、close 三次系统调用；Echo 每次往返都要停放，每次操作的系统调用从 4.1 次变成约 7 次。留下的做法只在读者跟上程序、要等时才重新看着 |
+| macOS：读、写各用自己的 dup（写的只在 Write 等空间时有） | latch 的 shim 上，把 4 MB 粘进一个读完输入的程序：13.6 → 11.8 MB/s，每 MB 的 CPU 72.9 → 84.0 ms，全在内核（交替 6 轮） | netpoller 给每个 dup 都登记可读和可写，两个 dup 时程序每读走一次输入都报两次可写；共用一个后 13.7 MB/s、72.7 ms |
+| Linux：一次不用等就读到输入的 Read 也不再看着 master（macOS 的做法） | ReadLinesWork +2.4%（p 0.01），CPU +2.3% | 读者每次落后再跟上都多两次 `epoll_ctl`，比省下的唤醒贵 |
+| macOS：连续两次不用等就读到输入才不再看着（只有一次时常常是马上又要等的读者） | ptykit 的基准不变；latch 的 shim 上 `cat` 116 → 88 MB/s、每 MB 的 CPU 15.6 → 21.9 ms（交替 3 轮） | shim 读到一块就去发，下一次读通常就不用等，只等一次就取消正是它要的 |
 | macOS：写改回经 `unix.Write`（告诉调度器）或 `os.File.Write`，读改回经 `unix.Read`，不用 dup | WriteKey 仍以慢状态为主（见下文） | 和这些写法无关 |
 
 Go 1.26、1.27（到 1.27.5）的发布说明和 `GOEXPERIMENT`、`GODEBUG` 里没有和 netpoll、`internal/poll`、`os.File` 的截止时间、`RawConn` 相关的改动或开关。

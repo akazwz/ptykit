@@ -32,19 +32,66 @@ import (
 // writeWaitsWritable is false: out signals room by becoming readable.
 const writeWaitsWritable = false
 
-// waitFiles returns the epoll instances, in holding the master for input
+// unwatchWhenFound is false: a Read that finds input without waiting leaves
+// the master watched. The two epoll_ctl for each time the reader falls
+// behind and catches up cost more here than the wakeups they save:
+// ReadLinesWork took 2.4% longer, with 2.3% more CPU.
+const unwatchWhenFound = false
+
+// openWaitFiles makes the epoll instances, in holding the master for input
 // and out holding it for nothing until a write arms it: otherwise every
-// input the program reads would signal it. It closes neither on failure.
-func waitFiles(fd int) (in, out *os.File, err error) {
-	if in, err = newEpoll(fd, unix.EPOLLIN); err != nil {
-		return nil, nil, err
+// input the program reads would signal it.
+func (t *terminal) openWaitFiles() error {
+	in, err := newEpoll(t.fd, unix.EPOLLIN)
+	if err != nil {
+		return err
 	}
-	if out, err = newEpoll(fd, 0); err != nil {
+	out, err := newEpoll(t.fd, 0)
+	if err != nil {
 		in.Close()
-		return nil, nil, err
+		return err
 	}
-	return in, out, nil
+	inConn, err := in.SyscallConn()
+	if err == nil {
+		t.outConn, err = out.SyscallConn()
+	}
+	if err != nil {
+		in.Close()
+		out.Close()
+		return err
+	}
+	t.in, t.inConn, t.out = in, inConn, out
+	t.rdl.attach(in)
+	t.wdl.attach(out)
+	return nil
 }
+
+// watchInput has in hold the master for input again, under fmu and rmu.
+// Input already there signals it.
+func (t *terminal) watchInput() error { return t.holdInput(unix.EPOLLIN) }
+
+// unwatchInput has in hold the master for nothing but hangups, which it
+// cannot leave out, under fmu and rmu.
+func (t *terminal) unwatchInput() { t.holdInput(0) }
+
+func (t *terminal) holdInput(events uint32) error {
+	var err error
+	cerr := t.inConn.Control(func(ep uintptr) {
+		ev := unix.EpollEvent{Events: events, Fd: int32(t.fd)}
+		err = unix.EpollCtl(int(ep), unix.EPOLL_CTL_MOD, t.fd, &ev)
+	})
+	if cerr != nil {
+		return cerr
+	}
+	if err != nil {
+		return os.NewSyscallError("epoll_ctl", err)
+	}
+	return nil
+}
+
+// openOut and closeOut have nothing to do: out is there all along.
+func (t *terminal) openOut() error { return nil }
+func (t *terminal) closeOut()      {}
 
 // newEpoll returns an epoll instance holding fd for events, in the
 // netpoller.
