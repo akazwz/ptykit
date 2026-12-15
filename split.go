@@ -111,6 +111,10 @@ func (m *Master) Resize(s Size) error { return m.impl.resize(s) }
 // Size is the terminal's size, on macOS and Linux.
 func (m *Master) Size() (Size, error) { return m.impl.size() }
 
+// Echoes reports whether the terminal echoes what is written to it, as a
+// program in cooked mode has it (ECHO); on macOS and Linux.
+func (m *Master) Echoes() (bool, error) { return m.impl.echoes() }
+
 // Close closes this side of the terminal: Read and Write in progress end
 // with os.ErrClosed. The terminal and its program go on while the Process
 // holds it.

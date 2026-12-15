@@ -97,6 +97,19 @@ func newMaster(fd uintptr) (*terminal, error) {
 	return newMasterOf(int(fd))
 }
 
+func (t *terminal) echoes() (bool, error) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if t.closed {
+		return false, os.ErrClosed
+	}
+	tio, err := unix.IoctlGetTermios(t.fd, getTermios)
+	if err != nil {
+		return false, err
+	}
+	return tio.Lflag&unix.ECHO != 0, nil
+}
+
 func (t *terminal) size() (Size, error) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()

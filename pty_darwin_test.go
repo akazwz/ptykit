@@ -13,3 +13,5 @@ func makeRaw(fd int) {
 		panic(err)
 	}
 }
+
+const setTermios = unix.TIOCSETA

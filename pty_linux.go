@@ -192,3 +192,6 @@ func (c *cgroup) close() {
 		c.dir.Close()
 	}
 }
+
+// getTermios is the ioctl that reads a terminal's termios.
+const getTermios = unix.TCGETS

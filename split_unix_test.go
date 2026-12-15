@@ -142,3 +142,33 @@ func TestOutputOfAnExitNobodyReadIsKept(t *testing.T) {
 		t.Fatalf("exit %v, %v", st, err)
 	}
 }
+
+// A Master tells whether the terminal echoes, as the program last set it.
+func TestAMasterTellsWhetherTheTerminalEchoes(t *testing.T) {
+	p, m := heldPair(t, helperCommand(t, "sleep"))
+	readMasterUntil(t, m, "ready")
+	if echoes, err := m.Echoes(); err != nil || !echoes {
+		t.Fatalf("a new terminal: echoes %v, %v", echoes, err)
+	}
+	// As a program in raw mode would: the slave's settings are the master's.
+	err := p.Control(func(fd uintptr) {
+		tio, err := unix.IoctlGetTermios(int(fd), getTermios)
+		if err == nil {
+			tio.Lflag &^= unix.ECHO
+			err = unix.IoctlSetTermios(int(fd), setTermios, tio)
+		}
+		if err != nil {
+			t.Error(err)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if echoes, err := m.Echoes(); err != nil || echoes {
+		t.Fatalf("with echo off: echoes %v, %v", echoes, err)
+	}
+	m.Close()
+	if _, err := m.Echoes(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("closed: %v", err)
+	}
+}

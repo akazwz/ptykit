@@ -109,3 +109,6 @@ func openCgroup(path string) (*cgroup, error) {
 func (*cgroup) apply(*syscall.SysProcAttr) {}
 func (*cgroup) kill() (int, error)         { return 0, nil }
 func (*cgroup) close()                     {}
+
+// getTermios is the ioctl that reads a terminal's termios.
+const getTermios = unix.TIOCGETA

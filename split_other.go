@@ -25,3 +25,5 @@ func (*held) close() error                { return errors.ErrUnsupported }
 func newMaster(uintptr) (*terminal, error) { return nil, errors.ErrUnsupported }
 
 func (*terminal) size() (Size, error) { return Size{}, errors.ErrUnsupported }
+
+func (*terminal) echoes() (bool, error) { return false, errors.ErrUnsupported }

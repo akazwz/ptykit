@@ -62,3 +62,5 @@ func TestCgroup(t *testing.T) {
 	}
 	waitDead(t, pid)
 }
+
+const setTermios = unix.TCSETS
