@@ -61,6 +61,10 @@ func helper(mode string, args []string) {
 		}
 		fmt.Fprintln(w, "end-of-lines")
 		w.Flush()
+		if len(args) > 1 {
+			code, _ := strconv.Atoi(args[1])
+			os.Exit(code)
+		}
 	case "flood":
 		b := bytes.Repeat([]byte("flood "), 1000)
 		for {

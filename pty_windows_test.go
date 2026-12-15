@@ -24,6 +24,9 @@ import (
 
 func platformHelper(mode string, args []string) bool {
 	switch mode {
+	case "reader":
+		readerHelper()
+		return true
 	case "sink":
 		sinkHelper(args)
 		return true

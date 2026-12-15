@@ -26,8 +26,10 @@ const closeTimeout = 5 * time.Second
 
 var procPeekNamedPipe = windows.NewLazySystemDLL("kernel32.dll").NewProc("PeekNamedPipe")
 
+// terminal is a Terminal, or the Master of a terminal another process holds
+// (newMasterOf): then it has only the pipes, and no console or process.
 type terminal struct {
-	api     *conptyAPI
+	api     *conptyAPI // nil for a Master
 	in, out *os.File   // overlapped pipes
 	wmu     sync.Mutex // held by write, so that writeAvailable goes after it
 	job     windows.Handle
@@ -45,7 +47,43 @@ type terminal struct {
 	closeErr  error
 }
 
-func start(c Command) (_ *terminal, err error) {
+// console is a program started in a new pseudo console: the console, this
+// side's ends of its two pipes, and the job the program and whatever it
+// starts are in. The pipes are in no completion port yet.
+type console struct {
+	api     *conptyAPI
+	out, in windows.Handle // overlapped: output read here, input written
+	hpc     windows.Handle
+	job     windows.Handle
+	process windows.Handle
+	id      uint32
+}
+
+func start(c Command) (*terminal, error) {
+	con, err := openConsole(c)
+	if err != nil {
+		return nil, err
+	}
+	t := &terminal{api: con.api, hpc: con.hpc, job: con.job, process: con.process, id: con.id, done: make(chan struct{})}
+	if t.out, err = pollable(con.out, "conpty"); err == nil {
+		t.in, err = pollable(con.in, "conpty")
+	} else {
+		windows.CloseHandle(con.in)
+	}
+	if err != nil {
+		windows.TerminateJobObject(t.job, 1)
+		t.release()
+		return nil, &StartError{Stage: StageTerminal, Err: err}
+	}
+	go func() {
+		defer close(t.done)
+		t.status, t.waitErr = waitProcess(t.process)
+	}()
+	return t, nil
+}
+
+// openConsole starts c in a new pseudo console.
+func openConsole(c Command) (_ *console, err error) {
 	// CreateProcess runs batch files through cmd.exe, whose parsing makes it
 	// impossible to quote arguments safely.
 	if c.CommandLine == "" {
@@ -63,57 +101,80 @@ func start(c Command) (_ *terminal, err error) {
 		return nil, &StartError{Stage: StageTerminal, Err: err}
 	}
 
-	t := &terminal{api: api, done: make(chan struct{})}
+	con := &console{api: api}
 	defer func() {
 		if err != nil {
-			t.release()
+			con.release()
 		}
 	}()
-	terminalError := func(err error) (*terminal, error) {
+	terminalError := func(err error) (*console, error) {
 		return nil, &StartError{Stage: StageTerminal, Err: err}
 	}
 
 	var conIn, conOut windows.Handle
-	if t.in, conIn, err = newPipe(false); err != nil {
+	if con.in, conIn, err = newPipe(false); err != nil {
 		return terminalError(err)
 	}
 	defer windows.CloseHandle(conIn)
-	if t.out, conOut, err = newPipe(true); err != nil {
+	if con.out, conOut, err = newPipe(true); err != nil {
 		return terminalError(err)
 	}
 	defer windows.CloseHandle(conOut)
-	var hpc windows.Handle
 	if err := hresult(api.create.Call(packCoord(c.Size), uintptr(conIn), uintptr(conOut), 0,
-		uintptr(unsafe.Pointer(&hpc)))); err != nil {
+		uintptr(unsafe.Pointer(&con.hpc)))); err != nil {
 		return terminalError(err)
 	}
-	t.hpc = hpc
 
-	if t.job, err = newJob(); err != nil {
+	if con.job, err = newJob(); err != nil {
 		return terminalError(err)
 	}
-	if err := t.startProcess(c); err != nil {
+	if err := con.startProcess(c); err != nil {
 		return nil, &StartError{Stage: StageProcess, Path: c.Path, Err: err}
 	}
 	// Once the reference is released, the console host exits with its last
 	// client, which ends the output with io.EOF.
-	if err := hresult(api.release.Call(uintptr(t.hpc))); err != nil {
-		windows.TerminateJobObject(t.job, 1)
+	if err := hresult(api.release.Call(uintptr(con.hpc))); err != nil {
+		windows.TerminateJobObject(con.job, 1)
 		return terminalError(err)
 	}
-	go t.watch()
-	return t, nil
+	return con, nil
 }
 
-func (t *terminal) startProcess(c Command) error {
+// release closes whatever of con is open.
+func (con *console) release() {
+	for _, h := range []*windows.Handle{&con.in, &con.out, &con.process, &con.job} {
+		if *h != 0 {
+			windows.CloseHandle(*h)
+			*h = 0
+		}
+	}
+	if con.hpc != 0 {
+		con.api.close.Call(uintptr(con.hpc))
+		con.hpc = 0
+	}
+}
+
+// pollable makes h, an overlapped pipe, a file whose reads and writes wait in
+// Go's completion port, with deadlines. h is the file's, or closed when it
+// cannot be.
+func pollable(h windows.Handle, name string) (*os.File, error) {
+	f := os.NewFile(uintptr(h), name)
+	if err := f.SetDeadline(time.Time{}); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("pipe is not pollable: %w", err)
+	}
+	return f, nil
+}
+
+func (con *console) startProcess(c Command) error {
 	attrs, err := windows.NewProcThreadAttributeList(1)
 	if err != nil {
 		return err
 	}
 	defer attrs.Delete()
 	// The attribute value is the handle itself, not a pointer to it.
-	value := *(*unsafe.Pointer)(unsafe.Pointer(&t.hpc))
-	if err := attrs.Update(windows.PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, value, unsafe.Sizeof(t.hpc)); err != nil {
+	value := *(*unsafe.Pointer)(unsafe.Pointer(&con.hpc))
+	if err := attrs.Update(windows.PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, value, unsafe.Sizeof(con.hpc)); err != nil {
 		return err
 	}
 	var si windows.StartupInfoEx
@@ -152,8 +213,8 @@ func (t *terminal) startProcess(c Command) error {
 		return err
 	}
 	defer windows.CloseHandle(pi.Thread)
-	t.process, t.id = pi.Process, pi.ProcessId
-	err = windows.AssignProcessToJobObject(t.job, pi.Process)
+	con.process, con.id = pi.Process, pi.ProcessId
+	err = windows.AssignProcessToJobObject(con.job, pi.Process)
 	if err == nil {
 		_, err = windows.ResumeThread(pi.Thread)
 	}
@@ -163,24 +224,27 @@ func (t *terminal) startProcess(c Command) error {
 	return err
 }
 
-// newPipe creates a pipe and returns this process's end, which supports
-// deadlines, and the console's end, which is synchronous. Windows has no
-// anonymous pipes that work this way, so it is a named pipe that only this user
-// can open, and whose only instance is already connected.
-func newPipe(inbound bool) (*os.File, windows.Handle, error) {
+// newPipe creates a pipe and returns this process's end, overlapped, and the
+// console's end, which is synchronous. Windows has no anonymous pipes that
+// work this way, so it is a named pipe that only this user can open, and
+// whose only instance is already connected. This end, which may be read and
+// written by another process (a Master), is in no completion port; its file
+// object skips the completion port and the handle's event for operations that
+// complete at once, for whoever reads it (Go then waits for no packet).
+func newPipe(inbound bool) (server, client windows.Handle, err error) {
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
-		return nil, 0, err
+		return 0, 0, err
 	}
 	sd, err := windows.SecurityDescriptorFromString("D:P(A;;GA;;;" + user.User.Sid.String() + ")")
 	if err != nil {
-		return nil, 0, err
+		return 0, 0, err
 	}
 	sa := &windows.SecurityAttributes{SecurityDescriptor: sd}
 	sa.Length = uint32(unsafe.Sizeof(*sa))
 	name, err := windows.UTF16PtrFromString(`\\.\pipe\LOCAL\ptykit-` + rand.Text())
 	if err != nil {
-		return nil, 0, err
+		return 0, 0, err
 	}
 	access := uint32(windows.GENERIC_READ)
 	if inbound {
@@ -191,24 +255,23 @@ func newPipe(inbound bool) (*os.File, windows.Handle, error) {
 	// os.NewFile detects FILE_FLAG_OVERLAPPED and registers it with the poller
 	// (enabling SetWriteDeadline on the input pipe). The client end stays
 	// one-way.
-	server, err := windows.CreateNamedPipe(name,
+	server, err = windows.CreateNamedPipe(name,
 		windows.PIPE_ACCESS_DUPLEX|windows.FILE_FLAG_OVERLAPPED|windows.FILE_FLAG_FIRST_PIPE_INSTANCE,
 		windows.PIPE_TYPE_BYTE|windows.PIPE_REJECT_REMOTE_CLIENTS, 1, bufSize, bufSize, 0, sa)
 	if err != nil {
-		return nil, 0, fmt.Errorf("create pipe: %w", err)
+		return 0, 0, fmt.Errorf("create pipe: %w", err)
 	}
-	client, err := windows.CreateFile(name, access, 0, nil, windows.OPEN_EXISTING, 0, 0)
+	if err := windows.SetFileCompletionNotificationModes(server,
+		windows.FILE_SKIP_COMPLETION_PORT_ON_SUCCESS|windows.FILE_SKIP_SET_EVENT_ON_HANDLE); err != nil {
+		windows.CloseHandle(server)
+		return 0, 0, fmt.Errorf("pipe completion modes: %w", err)
+	}
+	client, err = windows.CreateFile(name, access, 0, nil, windows.OPEN_EXISTING, 0, 0)
 	if err != nil {
 		windows.CloseHandle(server)
-		return nil, 0, fmt.Errorf("open pipe: %w", err)
+		return 0, 0, fmt.Errorf("open pipe: %w", err)
 	}
-	f := os.NewFile(uintptr(server), "conpty")
-	if err := f.SetDeadline(time.Time{}); err != nil {
-		f.Close()
-		windows.CloseHandle(client)
-		return nil, 0, fmt.Errorf("pipe is not pollable: %w", err)
-	}
-	return f, client, nil
+	return server, client, nil
 }
 
 func newJob() (windows.Handle, error) {
@@ -275,18 +338,16 @@ func hresult(r, _ uintptr, _ error) error {
 	return nil
 }
 
-func (t *terminal) watch() {
-	defer close(t.done)
-	if _, err := windows.WaitForSingleObject(t.process, windows.INFINITE); err != nil {
-		t.waitErr = fmt.Errorf("ptykit: wait: %w", err)
-		return
+// waitProcess waits for the process h to exit and returns how it ended.
+func waitProcess(h windows.Handle) (ExitStatus, error) {
+	if _, err := windows.WaitForSingleObject(h, windows.INFINITE); err != nil {
+		return ExitStatus{}, fmt.Errorf("ptykit: wait: %w", err)
 	}
 	var code uint32
-	if err := windows.GetExitCodeProcess(t.process, &code); err != nil {
-		t.waitErr = fmt.Errorf("ptykit: wait: %w", err)
-		return
+	if err := windows.GetExitCodeProcess(h, &code); err != nil {
+		return ExitStatus{}, fmt.Errorf("ptykit: wait: %w", err)
 	}
-	t.status = ExitStatus{Code: int(code)}
+	return ExitStatus{Code: int(code)}, nil
 }
 
 func (t *terminal) pid() int { return int(t.id) }
@@ -299,10 +360,69 @@ func (t *terminal) read(p []byte) (int, error) {
 	return n, err
 }
 
+// write writes p to the input pipe, waiting for room as the program reads.
+// A write the pipe has no room for waits in it, and once cancelled (a
+// deadline, Close) reports nothing written, however much of it was read
+// meanwhile: all of it, seen (TestWritesCutInFlightLoseNothing). So only what
+// the pipe has room for is written, which it takes at once, and while it has
+// none a single byte, which, cancelled, was read or was not. That byte waits
+// until the program read all before it, and the next write fills the pipe
+// again.
 func (t *terminal) write(p []byte) (int, error) {
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
-	return t.in.Write(p)
+	n := 0
+	for n < len(p) {
+		r, err := t.room()
+		if err != nil {
+			return n, err
+		}
+		m, err := t.in.Write(p[n : n+min(len(p)-n, max(r, 1))])
+		n += m
+		if err != nil {
+			return n, err
+		}
+	}
+	return n, nil
+}
+
+// room is how much the input pipe takes now, without waiting.
+func (t *terminal) room() (int, error) {
+	rc, err := t.in.SyscallConn()
+	if err != nil {
+		return 0, err
+	}
+	var r int
+	var qerr error
+	if rc.Control(func(fd uintptr) { r, qerr = pipeRoom(windows.Handle(fd)) }) != nil {
+		return 0, &os.PathError{Op: "write", Path: t.in.Name(), Err: os.ErrClosed} // the only way Control fails
+	}
+	if qerr != nil {
+		return 0, &os.PathError{Op: "write", Path: t.in.Name(), Err: qerr}
+	}
+	return r, nil
+}
+
+// pipeLocalInformation is FILE_PIPE_LOCAL_INFORMATION.
+type pipeLocalInformation struct {
+	NamedPipeType, NamedPipeConfiguration, MaximumInstances, CurrentInstances uint32
+	InboundQuota, ReadDataAvailable, OutboundQuota, WriteQuotaAvailable       uint32
+	NamedPipeState, NamedPipeEnd                                              uint32
+}
+
+// filePipeLocalInformation is the FILE_INFORMATION_CLASS of
+// pipeLocalInformation.
+const filePipeLocalInformation = 24
+
+// pipeRoom is the free space of the pipe h's buffer, which a write takes at
+// once.
+func pipeRoom(h windows.Handle) (int, error) {
+	var info pipeLocalInformation
+	var iosb windows.IO_STATUS_BLOCK
+	if err := windows.NtQueryInformationFile(h, &iosb, (*byte)(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)), filePipeLocalInformation); err != nil {
+		return 0, err
+	}
+	return int(info.WriteQuotaAvailable), nil
 }
 
 func (t *terminal) writeAvailable(p []byte) (int, error) {
@@ -336,28 +456,6 @@ func (t *terminal) writeAvailable(p []byte) (int, error) {
 		return 0, os.ErrClosed
 	}
 	return n, werr
-}
-
-// pipeLocalInformation is FILE_PIPE_LOCAL_INFORMATION.
-type pipeLocalInformation struct {
-	NamedPipeType, NamedPipeConfiguration, MaximumInstances, CurrentInstances uint32
-	InboundQuota, ReadDataAvailable, OutboundQuota, WriteQuotaAvailable       uint32
-	NamedPipeState, NamedPipeEnd                                              uint32
-}
-
-// filePipeLocalInformation is the FILE_INFORMATION_CLASS of
-// pipeLocalInformation.
-const filePipeLocalInformation = 24
-
-// pipeRoom is the free space of the pipe h's buffer, which a write takes at
-// once.
-func pipeRoom(h windows.Handle) (int, error) {
-	var info pipeLocalInformation
-	var iosb windows.IO_STATUS_BLOCK
-	if err := windows.NtQueryInformationFile(h, &iosb, (*byte)(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)), filePipeLocalInformation); err != nil {
-		return 0, err
-	}
-	return int(info.WriteQuotaAvailable), nil
 }
 
 func (t *terminal) setReadDeadline(d time.Time) error  { return t.out.SetReadDeadline(d) }
@@ -471,6 +569,9 @@ func (t *terminal) resize(s Size) error {
 	if err := s.validate(); err != nil {
 		return err
 	}
+	if t.api == nil {
+		return errors.ErrUnsupported // the Process's to do
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.hpc == 0 {
@@ -485,18 +586,40 @@ func (t *terminal) close() error {
 }
 
 func (t *terminal) doClose() error {
-	killErr := windows.TerminateJobObject(t.job, 1)
+	closePipes := func() error { return errors.Join(t.in.Close(), t.out.Close()) }
+	if t.api == nil {
+		return closePipes() // a Master: the terminal is another's
+	}
+	remain, err := endJob(t.job, closePipes, t.closeConsole)
+	if remain {
+		// Leave the process handle open until it is waited for, then
+		// release both.
+		go func() {
+			<-t.done
+			t.release()
+		}()
+		return err
+	}
+	<-t.done
+	t.release()
+	return err
+}
+
+// endJob kills the job's processes, closes the pipes (closePipes), then the
+// console, and waits for the processes to be gone, closeTimeout at most:
+// remain says some were left, with ErrProcessesRemain in err.
+func endJob(job windows.Handle, closePipes func() error, closeConsole func()) (remain bool, err error) {
+	killErr := windows.TerminateJobObject(job, 1)
 	// The pipes go before the pseudo-console. A console host that is blocked
 	// writing output fails at once, so closing it cannot wait on us.
-	inErr := t.in.Close()
-	outErr := t.out.Close()
-	t.closeConsole()
+	pipeErr := closePipes()
+	closeConsole()
 
 	deadline := time.Now().Add(closeTimeout)
 	left := 1
 	var queryErr error
 	for pause := time.Millisecond; ; pause = min(pause*2, 50*time.Millisecond) {
-		n, err := activeProcesses(t.job)
+		n, err := activeProcesses(job)
 		if err == nil {
 			left = n
 			queryErr = nil
@@ -509,16 +632,9 @@ func (t *terminal) doClose() error {
 		time.Sleep(pause)
 	}
 	if left > 0 {
-		// Leave the process handle open until watch finishes, then release both.
-		go func() {
-			<-t.done
-			t.release()
-		}()
-		return errors.Join(ErrProcessesRemain, killErr, queryErr, inErr, outErr)
+		return true, errors.Join(ErrProcessesRemain, killErr, queryErr, pipeErr)
 	}
-	<-t.done
-	t.release()
-	return errors.Join(killErr, inErr, outErr)
+	return false, errors.Join(killErr, pipeErr)
 }
 
 func (t *terminal) closeConsole() {
@@ -539,7 +655,9 @@ func (t *terminal) release() {
 	if t.out != nil {
 		t.out.Close()
 	}
-	t.closeConsole()
+	if t.api != nil {
+		t.closeConsole()
+	}
 	if t.process != 0 {
 		windows.CloseHandle(t.process)
 		t.process = 0

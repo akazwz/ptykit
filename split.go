@@ -9,7 +9,9 @@ import (
 // one that starts the program (StartProcess) is its parent, waits for it and
 // ends it, and keeps the master open without ever reading it; another process
 // given a duplicate of the master (on macOS and Linux a descriptor passed over
-// a Unix socket) reads and writes it as a Master. The program's terminal then
+// a Unix socket, on Windows the console's two pipes put into it with
+// DuplicateHandle: ControlPipes, NewMasterPipes) reads and writes it as a
+// Master. The program's terminal then
 // outlives the reader: a new reader takes the master up where the last one
 // left it, and output written meanwhile waits in the terminal.
 
@@ -52,9 +54,9 @@ func (p *Process) Wait() (ExitStatus, error) {
 // Resize changes the size and notifies the program.
 func (p *Process) Resize(s Size) error { return p.impl.resize(s) }
 
-// Control calls f with the master's descriptor (on Windows not used), which
-// stays open while f runs: to pass a duplicate of it to another process. It
-// returns os.ErrClosed after Close.
+// Control calls f with the master's descriptor, which stays open while f
+// runs: to pass a duplicate of it to another process. It returns
+// os.ErrClosed after Close; on Windows errors.ErrUnsupported (ControlPipes).
 func (p *Process) Control(f func(master uintptr)) error { return p.impl.control(f) }
 
 // Close kills the process tree and closes the terminal. Output that no
@@ -71,7 +73,8 @@ type Master struct {
 var _ io.ReadWriteCloser = (*Master)(nil)
 
 // NewMaster reads and writes the terminal whose master is fd, a descriptor
-// this process owns from then on (on macOS and Linux). It is made
+// this process owns from then on (on macOS and Linux; on Windows
+// NewMasterPipes). It is made
 // non-blocking, which every descriptor of the master then is. fd is closed
 // if NewMaster fails.
 func NewMaster(fd uintptr) (*Master, error) {
