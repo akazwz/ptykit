@@ -18,9 +18,21 @@ import (
 // closeTimeout bounds how long close waits for killed processes to disappear.
 const closeTimeout = 5 * time.Second
 
-type terminal struct {
+// process is a program started on a terminal, from its parent's side: it
+// waits for the program and ends it with the rest of its session.
+type process struct {
 	proc   *os.Process
 	cgroup *cgroup // nil unless Command.Cgroup was set
+
+	done    chan struct{} // closed once status and waitErr are set
+	status  ExitStatus
+	waitErr error
+}
+
+type terminal struct {
+	// The program, for a Terminal; nil for a Master, which only reads and
+	// writes.
+	*process
 
 	// fd is the master's descriptor. mu is held for reading while fd is
 	// used outside the waiter, and for writing to set closed, after which fd
@@ -36,10 +48,6 @@ type terminal struct {
 
 	waiter // how Read and Write wait for the master, per system
 
-	done    chan struct{} // closed once status and waitErr are set
-	status  ExitStatus
-	waitErr error
-
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -48,39 +56,63 @@ type terminal struct {
 const masterName = "/dev/ptmx"
 
 func start(c Command) (*terminal, error) {
-	if err := unix.Access(c.Path, unix.X_OK); err != nil {
-		return nil, &StartError{Stage: StageExecutable, Path: c.Path, Err: err}
-	}
-	cg, err := openCgroup(c.Cgroup)
+	p, fd, _, err := startProcess(c, false)
 	if err != nil {
-		return nil, &StartError{Stage: StageConfig, Path: c.Cgroup, Err: err}
+		return nil, err
 	}
-	t, err := startIn(c, cg)
-	if err != nil {
-		cg.close()
+	t, err := newMasterOf(fd)
+	if err != nil { // it has closed fd
+		p.end(func() error { return nil })
+		return nil, &StartError{Stage: StageTerminal, Err: err}
+	}
+	t.process = p
+	return t, nil
+}
+
+// newMasterOf makes a terminal that reads and writes the master fd, which
+// it owns from then on: closed when it fails.
+func newMasterOf(fd int) (*terminal, error) {
+	// Non-blocking mode lets Close and deadlines interrupt reads and writes:
+	// they wait in Go's netpoller, not in the system call. It is the open
+	// file's, so every descriptor of the master has it, in any process.
+	if err := unix.SetNonblock(fd, true); err != nil {
+		unix.Close(fd)
+		return nil, err
+	}
+	t := &terminal{fd: fd}
+	if err := t.openWaiter(); err != nil { // it has closed fd
 		return nil, err
 	}
 	return t, nil
 }
 
-func startIn(c Command, cg *cgroup) (*terminal, error) {
+// startProcess starts c on a new terminal and returns it and the master's
+// descriptor, which no netpoller watches; with keepSlave, also a descriptor
+// of the slave, else -1.
+func startProcess(c Command, keepSlave bool) (*process, int, int, error) {
+	if err := unix.Access(c.Path, unix.X_OK); err != nil {
+		return nil, -1, -1, &StartError{Stage: StageExecutable, Path: c.Path, Err: err}
+	}
+	cg, err := openCgroup(c.Cgroup)
+	if err != nil {
+		return nil, -1, -1, &StartError{Stage: StageConfig, Path: c.Cgroup, Err: err}
+	}
+	p, fd, sfd, err := startIn(c, cg, keepSlave)
+	if err != nil {
+		cg.close()
+		return nil, -1, -1, err
+	}
+	return p, fd, sfd, nil
+}
+
+func startIn(c Command, cg *cgroup, keepSlave bool) (*process, int, int, error) {
 	fd, name, err := openMaster()
 	if err != nil {
-		return nil, &StartError{Stage: StageTerminal, Err: err}
+		return nil, -1, -1, &StartError{Stage: StageTerminal, Err: err}
 	}
-	// Non-blocking mode lets Close and deadlines interrupt reads and writes:
-	// they wait in Go's netpoller, not in the system call.
-	if err := unix.SetNonblock(fd, true); err != nil {
+	fail := func(stage StartStage, path string, err error) (*process, int, int, error) {
 		unix.Close(fd)
-		return nil, &StartError{Stage: StageTerminal, Err: err}
-	}
-	t := &terminal{fd: fd, done: make(chan struct{})}
-	if err := t.openWaiter(); err != nil { // it has closed fd
-		return nil, &StartError{Stage: StageTerminal, Err: err}
-	}
-	fail := func(stage StartStage, path string, err error) (*terminal, error) {
-		t.closeMaster()
-		return nil, &StartError{Stage: stage, Path: path, Err: err}
+		return nil, -1, -1, &StartError{Stage: stage, Path: path, Err: err}
 	}
 
 	sfd, err := openRetry(name, unix.O_RDWR|unix.O_NOCTTY|unix.O_CLOEXEC)
@@ -105,9 +137,17 @@ func startIn(c Command, cg *cgroup) (*terminal, error) {
 		return fail(StageProcess, c.Path, cause(err))
 	}
 
-	t.proc, t.cgroup = proc, cg
-	go t.watch()
-	return t, nil
+	p := &process{proc: proc, cgroup: cg, done: make(chan struct{})}
+	go p.watch()
+	kept := -1
+	if keepSlave {
+		// Its own descriptor, blocking as the slave was opened: the File's
+		// closes on return.
+		if d, err := unix.FcntlInt(uintptr(sfd), unix.F_DUPFD_CLOEXEC, 0); err == nil {
+			kept = d
+		}
+	}
+	return p, fd, kept, nil
 }
 
 // openRetry opens a file, retrying errors that only mean to try again.
@@ -129,22 +169,22 @@ func openRetry(name string, flags int) (int, error) {
 // watch records how the program ended but leaves it as a zombie. That keeps its
 // process ID, which is also the session ID, from being reused before close has
 // used it to find the session's processes.
-func (t *terminal) watch() {
-	defer close(t.done)
-	code, status, err := waitNoReap(t.proc.Pid)
+func (p *process) watch() {
+	defer close(p.done)
+	code, status, err := waitNoReap(p.proc.Pid)
 	if err != nil {
-		t.waitErr = fmt.Errorf("ptykit: wait: %w", err)
+		p.waitErr = fmt.Errorf("ptykit: wait: %w", err)
 		return
 	}
 	const cldExited = 1
 	if code == cldExited {
-		t.status = ExitStatus{Code: int(status) & 0xff}
+		p.status = ExitStatus{Code: int(status) & 0xff}
 	} else {
-		t.status = ExitStatus{Code: -1, Signal: syscall.Signal(status)}
+		p.status = ExitStatus{Code: -1, Signal: syscall.Signal(status)}
 	}
 }
 
-func (t *terminal) pid() int { return t.proc.Pid }
+func (p *process) pid() int { return p.proc.Pid }
 
 func (t *terminal) readAvailable(p []byte) (int, error) {
 	t.mu.RLock()
@@ -203,40 +243,48 @@ func (t *terminal) resize(s Size) error {
 }
 
 func (t *terminal) close() error {
-	t.closeOnce.Do(func() { t.closeErr = t.doClose() })
+	t.closeOnce.Do(func() {
+		if t.process == nil {
+			t.closeErr = t.closeMaster()
+			return
+		}
+		t.closeErr = t.end(t.closeMaster)
+	})
 	return t.closeErr
 }
 
-func (t *terminal) doClose() error {
+// end kills the session and its cgroup, closes the master by closeMaster,
+// and reaps the program.
+func (p *process) end(closeMaster func() error) error {
 	// Kill before closing the terminal, so that programs get no chance to
 	// react to the hangup. Closing then frees processes that macOS holds in
 	// exit until their output is read.
-	sid := t.proc.Pid
-	remaining, killErr := t.killAll(sid)
-	closeErr := t.closeMaster()
+	sid := p.proc.Pid
+	remaining, killErr := p.killAll(sid)
+	closeErr := closeMaster()
 
 	deadline := time.Now().Add(closeTimeout)
 	for pause := time.Millisecond; ; pause = min(pause*2, 50*time.Millisecond) {
-		if remaining == 0 && killErr == nil && t.exited() {
+		if remaining == 0 && killErr == nil && p.exited() {
 			break
 		}
 		if time.Now().After(deadline) {
 			break
 		}
 		time.Sleep(pause)
-		remaining, killErr = t.killAll(sid)
+		remaining, killErr = p.killAll(sid)
 	}
-	if !t.exited() {
+	if !p.exited() {
 		// Wait for watch to record the status before reaping the zombie.
 		go func() {
-			<-t.done
-			t.proc.Wait()
+			<-p.done
+			p.proc.Wait()
 		}()
-		t.cgroup.close()
+		p.cgroup.close()
 		return errors.Join(ErrProcessesRemain, killErr, closeErr)
 	}
-	_, reapErr := t.proc.Wait()
-	t.cgroup.close()
+	_, reapErr := p.proc.Wait()
+	p.cgroup.close()
 	if remaining > 0 || killErr != nil {
 		return errors.Join(ErrProcessesRemain, killErr, closeErr, reapErr)
 	}
@@ -251,9 +299,9 @@ func (t *terminal) closeMaster() error {
 	return t.closeWaiter()
 }
 
-func (t *terminal) exited() bool {
+func (p *process) exited() bool {
 	select {
-	case <-t.done:
+	case <-p.done:
 		return true
 	default:
 		return false
@@ -263,8 +311,8 @@ func (t *terminal) exited() bool {
 // killAll kills every live process of the session and cgroup, and returns how
 // many it found. Callers repeat it until there are none, since a process can
 // fork while the list is being made.
-func (t *terminal) killAll(sid int) (int, error) {
+func (p *process) killAll(sid int) (int, error) {
 	n, err := killSession(sid)
-	m, cerr := t.cgroup.kill()
+	m, cerr := p.cgroup.kill()
 	return n + m, errors.Join(err, cerr)
 }
