@@ -3,15 +3,15 @@ package ptykit
 import _ "embed"
 
 //go:embed conpty/amd64/conpty.dll
-var conptyDLLData []byte
+var conptyDLLData string
 
 //go:embed conpty/amd64/OpenConsole.exe
-var openConsoleX64Data []byte
+var openConsoleX64Data string
 
 // An amd64 process on an arm64 machine needs the arm64 console host.
 //
 //go:embed conpty/arm64/OpenConsole.exe
-var openConsoleARM64Data []byte
+var openConsoleARM64Data string
 
 var conptyDLL = conptyFile{"conpty.dll", conptyDLLData,
 	"e971856f89748dc3b458125e9afdd79b5e9574a7c937676116d3cbbd3b71f492"}

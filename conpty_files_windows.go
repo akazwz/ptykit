@@ -23,10 +23,13 @@ const (
 	imageFileMachineARM64 = 0xaa64
 )
 
-// conptyFile is an embedded file and its expected hash.
+// conptyFile is an embedded file and its expected hash. The data is a
+// string, in the image's read-only data: as a []byte it is writable data,
+// which Windows charges to every process's commit (2.3 MB) though never
+// written.
 type conptyFile struct {
 	name   string
-	data   []byte
+	data   string
 	sha256 string
 }
 
@@ -194,12 +197,12 @@ func openVerified(path string, f conptyFile) (*os.File, error) {
 }
 
 // replaceFile writes a complete file and moves it into place.
-func replaceFile(path string, data []byte) error {
+func replaceFile(path string, data string) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), "tmp-*")
 	if err != nil {
 		return err
 	}
-	_, err = tmp.Write(data)
+	_, err = tmp.WriteString(data)
 	if cerr := tmp.Close(); err == nil {
 		err = cerr
 	}

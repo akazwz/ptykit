@@ -195,7 +195,7 @@ func TestEnsureFile(t *testing.T) {
 				t.Error("file can be removed while it is held")
 			}
 			file.Seek(0, io.SeekStart)
-			if b, err := io.ReadAll(file); err != nil || !bytes.Equal(b, f.data) {
+			if b, err := io.ReadAll(file); err != nil || string(b) != f.data {
 				t.Errorf("wrong content, %v", err)
 			}
 		})
