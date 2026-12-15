@@ -4,13 +4,17 @@ package ptykit
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
@@ -20,6 +24,9 @@ import (
 
 func platformHelper(mode string, args []string) bool {
 	switch mode {
+	case "sink":
+		sinkHelper(args)
+		return true
 	case "size":
 		for {
 			var info windows.ConsoleScreenBufferInfo
@@ -230,4 +237,92 @@ func TestEnvBlock(t *testing.T) {
 		}
 		prev = idx
 	}
+}
+
+// sinkHelper reads args[0] bytes of input raw, then prints their SHA-256.
+func sinkHelper(args []string) {
+	want, _ := strconv.Atoi(args[0])
+	in := windows.Handle(os.Stdin.Fd())
+	if err := windows.SetConsoleMode(in, windows.ENABLE_VIRTUAL_TERMINAL_INPUT); err != nil {
+		fmt.Println("mode:", err)
+		os.Exit(1)
+	}
+	fmt.Println("ready")
+	h := sha256.New()
+	buf := make([]byte, 4096)
+	total := 0
+	for total < want {
+		n, err := os.Stdin.Read(buf)
+		if err != nil {
+			fmt.Println("read:", err)
+			os.Exit(1)
+		}
+		h.Write(buf[:n])
+		total += n
+		fmt.Printf("have %d\n", total)
+	}
+	fmt.Printf("sum<%x> n<%d>\n", h.Sum(nil), total)
+	time.Sleep(time.Hour)
+}
+
+// What WriteAvailable says it wrote is what the program gets: a paste larger
+// than the pipe has room for, offered again and again as latch does, arrives
+// once. A write cancelled once it did not complete at once reports nothing
+// written though the console host may have taken it in, and what is offered
+// again arrives twice (the program's sum differed every time).
+func TestWriteAvailableWritesWhatItSays(t *testing.T) {
+	const size = 4 << 20
+	term := mustStart(t, helperCommand(t, "sink", strconv.Itoa(size)))
+	readUntil(t, term, "ready")
+	data := make([]byte, size)
+	for i := range data {
+		data[i] = "abcdefghijklmnopqrstuvwxyz0123456789"[(i*7+i/97)%36]
+	}
+	want := fmt.Sprintf("sum<%x>", sha256.Sum256(data))
+	done := make(chan error, 1)
+	var calls, partial atomic.Int64
+	go func() {
+		rest := data
+		for len(rest) > 0 {
+			n, err := term.WriteAvailable(rest)
+			calls.Add(1)
+			if n > 0 && n < len(rest) {
+				partial.Add(1)
+			}
+			rest = rest[n:]
+			if err != nil {
+				done <- err
+				return
+			}
+			if n == 0 {
+				time.Sleep(time.Duration(rand.IntN(500)) * time.Microsecond)
+			}
+		}
+		done <- nil
+	}()
+	var out []byte
+	buf := make([]byte, 64<<10)
+	deadline := time.Now().Add(60 * time.Second)
+	for !bytes.Contains(out, []byte("sum<")) || !bytes.Contains(out[bytes.Index(out, []byte("sum<")):], []byte("\n")) {
+		if time.Now().After(deadline) {
+			t.Fatalf("no sum after %d calls; output ends %q", calls.Load(), out[max(0, len(out)-300):])
+		}
+		term.SetReadDeadline(time.Now().Add(time.Second))
+		n, err := term.Read(buf)
+		out = append(out, buf[:n]...)
+		if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatal(err)
+		}
+		if len(out) > 1<<20 {
+			out = out[len(out)-4096:]
+		}
+	}
+	at := bytes.Index(out, []byte("sum<"))
+	if got := string(out[at : at+len(want)]); got != want {
+		t.Fatalf("the program got %s, want %s; %d calls, %d partial", out[at:at+bytes.IndexByte(out[at:], '\n')], want, calls.Load(), partial.Load())
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("%d calls, %d partial", calls.Load(), partial.Load())
 }

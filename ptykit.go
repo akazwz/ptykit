@@ -236,9 +236,10 @@ func (t *Terminal) Write(p []byte) (int, error) { return t.impl.write(p) }
 // take to a goroutine that waits in Write. Input then reaches the program
 // without waking another goroutine.
 //
-// On macOS and Linux it writes as much as there is room for. On Windows the
-// pipe to the console host takes a write whole or not at all, so a p larger
-// than the room left is not taken until the host has read enough.
+// It writes as much as there is room for. On Windows that is the free space
+// of the pipe to the console host, which takes such a write at once: a write
+// that waits there and is cancelled reports nothing written, however much
+// of it the host read, so it is never started.
 func (t *Terminal) WriteAvailable(p []byte) (int, error) { return t.impl.writeAvailable(p) }
 
 // SetReadDeadline sets the time after which Read fails, including a Read in

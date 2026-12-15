@@ -321,13 +321,43 @@ func (t *terminal) writeAvailable(p []byte) (int, error) {
 	var n int
 	var werr error
 	if rc.Control(func(fd uintptr) {
-		if len(p) > 0 {
+		// Only what the pipe has room for, which it takes at once: a write
+		// that waits and is cancelled reports nothing written, however much
+		// of it the console host read.
+		r, err := pipeRoom(windows.Handle(fd))
+		if err != nil {
+			werr = &os.PathError{Op: "write", Path: t.in.Name(), Err: err}
+			return
+		}
+		if p = p[:min(len(p), r)]; len(p) > 0 {
 			n, werr = transferNow(windows.Handle(fd), p, true)
 		}
 	}) != nil {
 		return 0, os.ErrClosed
 	}
 	return n, werr
+}
+
+// pipeLocalInformation is FILE_PIPE_LOCAL_INFORMATION.
+type pipeLocalInformation struct {
+	NamedPipeType, NamedPipeConfiguration, MaximumInstances, CurrentInstances uint32
+	InboundQuota, ReadDataAvailable, OutboundQuota, WriteQuotaAvailable       uint32
+	NamedPipeState, NamedPipeEnd                                              uint32
+}
+
+// filePipeLocalInformation is the FILE_INFORMATION_CLASS of
+// pipeLocalInformation.
+const filePipeLocalInformation = 24
+
+// pipeRoom is the free space of the pipe h's buffer, which a write takes at
+// once.
+func pipeRoom(h windows.Handle) (int, error) {
+	var info pipeLocalInformation
+	var iosb windows.IO_STATUS_BLOCK
+	if err := windows.NtQueryInformationFile(h, &iosb, (*byte)(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)), filePipeLocalInformation); err != nil {
+		return 0, err
+	}
+	return int(info.WriteQuotaAvailable), nil
 }
 
 func (t *terminal) setReadDeadline(d time.Time) error  { return t.out.SetReadDeadline(d) }
@@ -376,10 +406,11 @@ func (t *terminal) readAvailable(p []byte) (int, error) {
 	return n, rerr
 }
 
-// transferNow reads what the pipe h has, or writes what it takes, now,
-// ignoring deadlines: an operation that does not complete at once is
-// cancelled. It returns 0 when nothing moved: another reader took the data
-// first, or the pipe is full.
+// transferNow reads what the pipe h has, or writes what it has room for,
+// now, ignoring deadlines. A read that does not complete at once is
+// cancelled: it returns 0 when another reader took the data first. A write
+// is waited for: one the pipe has room for completes at once, and a write
+// cancelled reports nothing written, however much of it was read.
 func transferNow(h windows.Handle, p []byte, write bool) (int, error) {
 	ev, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil {
@@ -410,7 +441,7 @@ func transferNow(h windows.Handle, p []byte, write bool) (int, error) {
 		err = windows.ReadFile(h, buf, &done, o)
 	}
 	if err == nil || err == windows.ERROR_IO_PENDING {
-		err = windows.GetOverlappedResult(h, o, &n, false)
+		err = windows.GetOverlappedResult(h, o, &n, write)
 		if err == windows.ERROR_IO_INCOMPLETE {
 			windows.CancelIoEx(h, o)
 			err = windows.GetOverlappedResult(h, o, &n, true)
@@ -427,10 +458,6 @@ func transferNow(h windows.Handle, p []byte, write bool) (int, error) {
 		}
 		return copy(p, buf[:n]), nil
 	case windows.ERROR_OPERATION_ABORTED:
-		// A cancelled write may have moved part of its buffer first.
-		if write {
-			return int(n), nil
-		}
 		return 0, nil
 	case windows.ERROR_BROKEN_PIPE:
 		if !write {
