@@ -397,7 +397,7 @@ func (t *terminal) setWriteDeadline(d time.Time) error { return t.wdl.set(d) }
 
 // deadline is the deadline of in or out. It reaches the netpoller only when a
 // call is about to wait there or waits there: a deadline set and cleared
-// while nothing waits, as the shim's pause and resume of a reader busy with
+// while nothing waits, as a relay's pause and resume of a reader busy with
 // a chunk, makes no call into the runtime at all, which takes about 70 ns
 // and three readings of the clock for each change. Setting it is one
 // compare-and-swap of state.

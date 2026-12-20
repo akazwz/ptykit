@@ -27,7 +27,7 @@ const writeWaitsWritable = true
 // watching the master, so that the program's writes until the next Read wake
 // nothing. Waking a thread in kevent for each costs more here than the
 // duplicate made and closed when the reader catches up: ReadLines 2-4%
-// faster, and latch's shim, which reads on while it sends what it read,
+// faster, and a host relay, which reads on while it sends what it read,
 // takes in `cat` a third faster with a third less CPU.
 const unwatchWhenFound = true
 

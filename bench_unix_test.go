@@ -136,9 +136,9 @@ func startPump(b *testing.B, size, count int) *Terminal {
 	return term
 }
 
-// drainLoop reads until EOF the way latch's shim does: a Read that may wait,
+// drainLoop reads until EOF the way a host's output pump does: a Read that may wait,
 // then, if avail, ReadAvailable for whatever else has arrived. work is spent
-// on each chunk, as the shim spends it passing a chunk on. It returns the
+// on each chunk, as the pump spends it passing a chunk on. It returns the
 // bytes, the reads that returned output, and the chunks handed on.
 func drainLoop(b *testing.B, term *Terminal, avail bool, work time.Duration) (total, reads, chunks int) {
 	buf := make([]byte, 32*1024)
@@ -189,7 +189,7 @@ func benchPump(b *testing.B, size int, avail bool, work time.Duration) {
 	b.ReportMetric(float64(total)/float64(max(chunks, 1)), "B/chunk")
 }
 
-// BenchmarkReadLines is the shim's read loop under seq: one 15-byte write
+// BenchmarkReadLines is a host relay's read loop under seq: one 15-byte write
 // at a time. An op is one line.
 func BenchmarkReadLines(b *testing.B) { benchPump(b, 15, true, 0) }
 
@@ -197,7 +197,7 @@ func BenchmarkReadLines(b *testing.B) { benchPump(b, 15, true, 0) }
 func BenchmarkReadLinesNoAvail(b *testing.B) { benchPump(b, 15, false, 0) }
 
 // BenchmarkReadLinesWork spends 2 µs on each chunk, about what passing it on
-// costs the shim.
+// costs the relay.
 func BenchmarkReadLinesWork(b *testing.B) { benchPump(b, 15, true, 2*time.Microsecond) }
 
 // BenchmarkReadLinesWorkNoAvail is the same with Read alone.
@@ -230,7 +230,7 @@ func BenchmarkEcho(b *testing.B) {
 	m.report(b)
 }
 
-// BenchmarkEchoGoroutines is a keystroke's round trip through latch's shim:
+// BenchmarkEchoGoroutines is a keystroke's round trip through a host that serves terminals over a socket:
 // the daemon at the other end of a socket, a goroutine taking input off the
 // socket, and one reading the terminal and writing its output to the socket.
 // The input goroutine must never wait for the program: it writes what the
@@ -307,7 +307,7 @@ func BenchmarkEchoGoroutines(b *testing.B) {
 }
 
 // socketPair returns the two ends of a connected Unix socket, in the
-// netpoller as the shim's connection to the daemon is.
+// netpoller as a relay's connection to the daemon is.
 func socketPair(b *testing.B) (net.Conn, net.Conn) {
 	// macOS has no SOCK_CLOEXEC: as the net package there, hold ForkLock so
 	// that no program starts with the descriptors before they are marked.
@@ -350,7 +350,7 @@ func BenchmarkWriteKey(b *testing.B) {
 }
 
 // BenchmarkReadAvailableEmpty is ReadAvailable when nothing has arrived, the
-// call that ends every drain in the shim.
+// call that ends every drain in a relay.
 func BenchmarkReadAvailableEmpty(b *testing.B) {
 	term := mustStart(b, helperCommand(b, "sleep"))
 	readUntil(b, term, "ready\r\n")
@@ -366,7 +366,7 @@ func BenchmarkReadAvailableEmpty(b *testing.B) {
 	m.report(b)
 }
 
-// BenchmarkSetReadDeadline is the shim pausing and resuming its reader: an op
+// BenchmarkSetReadDeadline is a relay pausing and resuming its reader: an op
 // sets a deadline of now and clears it.
 func BenchmarkSetReadDeadline(b *testing.B) {
 	term := mustStart(b, helperCommand(b, "sleep"))

@@ -14,8 +14,8 @@ import (
 //
 // The slave is kept so that the program's exit is not the terminal's last
 // close. On macOS that close waits some 0.6 s for the output to be read and
-// then throws it away: a program that exits while no Master reads (a latch
-// upgrading) would lose its last output. With the slave kept, its exit
+// then throws it away: a program that exits while no Master reads (a host
+// handing the terminal over to a new process) would lose its last output. With the slave kept, its exit
 // waits for the output to be read, as a write to a full terminal does; once
 // it has exited the slave is closed, so that a Master reads to the end.
 type held struct {

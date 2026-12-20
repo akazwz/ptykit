@@ -269,7 +269,7 @@ func sinkHelper(args []string) {
 }
 
 // What WriteAvailable says it wrote is what the program gets: a paste larger
-// than the pipe has room for, offered again and again as latch does, arrives
+// than the pipe has room for, offered again and again as a host that relays input does, arrives
 // once. A write cancelled once it did not complete at once reports nothing
 // written though the console host may have taken it in, and what is offered
 // again arrives twice (the program's sum differed every time).

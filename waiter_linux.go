@@ -23,7 +23,7 @@ import (
 // of CPU, against 14.4 µs and 6.1 µs). But a goroutine in a system call keeps
 // its P until sysmon takes it back, and a thread that waits on its own cannot
 // run the goroutines its output wakes: with a goroutine on each side, as in
-// latch's shim (BenchmarkEchoGoroutines), the round trip took 28.9 µs instead
+// a host relay (BenchmarkEchoGoroutines), the round trip took 28.9 µs instead
 // of 23.8 µs, and 147 µs instead of 22 µs with GOMAXPROCS=1. Handing the P on
 // first (the runtime's entersyscallblock) is slower still: the runtime then
 // wakes a thread to poll the network and, on the way back, sysmon, each time
