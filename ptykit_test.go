@@ -454,6 +454,9 @@ func TestCloseUnreadOutputWithAMasterOpen(t *testing.T) {
 	default:
 		t.Error("the program is still running after Close")
 	}
+	if n, err := m.ReadAvailable(make([]byte, 100)); n != 0 || err != io.EOF {
+		t.Errorf("ReadAvailable after Close: %d bytes, %v; want io.EOF", n, err)
+	}
 	m.SetReadDeadline(time.Now().Add(5 * time.Second))
 	if out, err := io.ReadAll(m); err != nil || len(out) > 0 {
 		t.Errorf("the Master read %d bytes after Close, then %v; want io.EOF at once", len(out), err)
