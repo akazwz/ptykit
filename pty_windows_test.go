@@ -84,20 +84,30 @@ func TestDefaultSize(t *testing.T) {
 func TestUsesBundledHost(t *testing.T) {
 	term := mustStart(t, helperCommand(t, "sleep"))
 	readUntil(t, term, "ready")
+	if len(hostProcesses(t)) == 0 {
+		t.Error("no OpenConsole.exe child process")
+	}
+}
+
+// hostProcesses returns the process IDs of this process's OpenConsole.exe
+// children.
+func hostProcesses(t *testing.T) map[uint32]bool {
+	t.Helper()
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer windows.CloseHandle(snap)
+	hosts := map[uint32]bool{}
 	var e windows.ProcessEntry32
 	e.Size = uint32(unsafe.Sizeof(e))
 	for err = windows.Process32First(snap, &e); err == nil; err = windows.Process32Next(snap, &e) {
 		if e.ParentProcessID == uint32(os.Getpid()) &&
 			strings.EqualFold(windows.UTF16ToString(e.ExeFile[:]), "OpenConsole.exe") {
-			return
+			hosts[e.ProcessID] = true
 		}
 	}
-	t.Error("no OpenConsole.exe child process")
+	return hosts
 }
 
 func TestWriteBlocks(t *testing.T) {

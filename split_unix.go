@@ -3,6 +3,7 @@
 package ptykit
 
 import (
+	"errors"
 	"os"
 	"sync"
 
@@ -18,6 +19,7 @@ import (
 // handing the terminal over to a new process) would lose its last output. With the slave kept, its exit
 // waits for the output to be read, as a write to a full terminal does; once
 // it has exited the slave is closed, so that a Master reads to the end.
+// Close, which kills the program, throws that output away instead (discard).
 type held struct {
 	*process
 
@@ -79,19 +81,31 @@ func (h *held) control(f func(uintptr)) error {
 
 func (h *held) close() error {
 	h.closeOnce.Do(func() {
-		h.closeErr = h.end(func() error {
+		err := h.end(func() error {
+			// The program is killed: its exit no longer needs the slave.
 			h.closeSlave()
 			h.mu.Lock()
 			h.closed = true
 			h.mu.Unlock()
-			if err := unix.Close(h.fd); err != nil {
-				return &os.PathError{Op: "close", Path: masterName, Err: err}
-			}
 			return nil
-		})
+		}, h.discard)
+		// Closed once the processes are gone: until then discard uses it.
+		if e := unix.Close(h.fd); e != nil {
+			err = errors.Join(err, &os.PathError{Op: "close", Path: masterName, Err: e})
+		}
+		h.closeErr = err
 	})
 	return h.closeErr
 }
+
+// discard throws away the output nobody has read, and the input the program
+// has not, as closing the only master would. A Master elsewhere keeps the
+// terminal open, so closing this one does not: macOS would hold a dying
+// session leader in exit for as long as that Master does not read, and on
+// Linux it would read what the program wrote before it was killed. It is
+// done after every kill: a process that is writing when it is killed goes on
+// until the terminal is full.
+func (h *held) discard() { flushQueues(h.fd) }
 
 func newMaster(fd uintptr) (*terminal, error) {
 	return newMasterOf(int(fd))

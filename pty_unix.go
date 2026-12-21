@@ -61,8 +61,8 @@ func start(c Command) (*terminal, error) {
 		return nil, err
 	}
 	t, err := newMasterOf(fd)
-	if err != nil { // it has closed fd
-		p.end(func() error { return nil })
+	if err != nil { // it has closed fd, the only master
+		p.end(func() error { return nil }, func() {})
 		return nil, &StartError{Stage: StageTerminal, Err: err}
 	}
 	t.process = p
@@ -248,23 +248,27 @@ func (t *terminal) close() error {
 			t.closeErr = t.closeMaster()
 			return
 		}
-		t.closeErr = t.end(t.closeMaster)
+		// The master is the terminal's only one: closing it hangs the
+		// terminal up, which frees the processes macOS holds in exit
+		// until their output is read. Nothing is left to discard.
+		t.closeErr = t.end(t.closeMaster, func() {})
 	})
 	return t.closeErr
 }
 
-// end kills the session and its cgroup, closes the master by closeMaster,
-// and reaps the program.
-func (p *process) end(closeMaster func() error) error {
+// end kills the session and its cgroup and reaps the program. After the
+// first kill stop lets go of the terminal; after every kill, until the
+// killed processes are gone, discard throws away what nobody has read.
+func (p *process) end(stop func() error, discard func()) error {
 	// Kill before closing the terminal, so that programs get no chance to
-	// react to the hangup. Closing then frees processes that macOS holds in
-	// exit until their output is read.
+	// react to the hangup.
 	sid := p.proc.Pid
 	remaining, killErr := p.killAll(sid)
-	closeErr := closeMaster()
+	closeErr := stop()
 
 	deadline := time.Now().Add(closeTimeout)
 	for pause := time.Millisecond; ; pause = min(pause*2, 50*time.Millisecond) {
+		discard()
 		if remaining == 0 && killErr == nil && p.exited() {
 			break
 		}

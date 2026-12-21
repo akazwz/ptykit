@@ -34,6 +34,9 @@ func heldPair(t *testing.T, c Command) (*Process, *Master) {
 	return p, dupMaster(t, p)
 }
 
+// endlessWriter is a program that writes until it is killed.
+func endlessWriter(t *testing.T) Command { return helperCommand(t, "flood") }
+
 func dupMaster(t *testing.T, p *Process) *Master {
 	t.Helper()
 	out, in, err := dupPipes(p, windows.CurrentProcess())
@@ -133,6 +136,33 @@ func TestAProcessClosedEndsTheMastersReads(t *testing.T) {
 	}
 	if err := p.ControlPipes(func(uintptr, uintptr) {}); !errors.Is(err, os.ErrClosed) {
 		t.Fatalf("control after close: %v", err)
+	}
+}
+
+// Close ends the console host too while a Master elsewhere holds the pipes
+// without reading: the host does not wait to write what nobody will read.
+func TestCloseEndsTheHostWithAMasterOpen(t *testing.T) {
+	before := hostProcesses(t)
+	p, _ := heldPair(t, endlessWriter(t))
+	time.Sleep(300 * time.Millisecond) // let it fill the pipe
+	var host []uint32
+	for pid := range hostProcesses(t) {
+		if !before[pid] {
+			host = append(host, pid)
+		}
+	}
+	if len(host) != 1 {
+		t.Fatalf("console hosts started: %v", host)
+	}
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for hostProcesses(t)[host[0]] {
+		if time.Now().After(deadline) {
+			t.Fatal("the console host runs 5 s after Close")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

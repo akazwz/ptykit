@@ -354,10 +354,20 @@ func (t *terminal) pid() int { return int(t.id) }
 
 func (t *terminal) read(p []byte) (int, error) {
 	n, err := t.out.Read(p)
-	if errors.Is(err, windows.ERROR_BROKEN_PIPE) {
+	if outputEnded(err) {
 		err = io.EOF
 	}
 	return n, err
+}
+
+// outputEnded reports whether a read failed because the output has ended:
+// the console host has closed its end of the pipe, or a Process has
+// disconnected it (Close), which ReadFile reports as not connected and
+// PeekNamedPipe as a bad pipe.
+func outputEnded(err error) bool {
+	return errors.Is(err, windows.ERROR_BROKEN_PIPE) ||
+		errors.Is(err, windows.ERROR_PIPE_NOT_CONNECTED) ||
+		errors.Is(err, windows.ERROR_BAD_PIPE)
 }
 
 // write writes p to the input pipe, waiting for room as the program reads.
@@ -483,7 +493,7 @@ func (t *terminal) readAvailable(p []byte) (int, error) {
 		return 0, nil
 	}
 	if perr != nil {
-		if errors.Is(perr, windows.ERROR_BROKEN_PIPE) {
+		if outputEnded(perr) {
 			return 0, io.EOF
 		}
 		return 0, &os.PathError{Op: "read", Path: t.out.Name(), Err: perr}
@@ -549,18 +559,16 @@ func transferNow(h windows.Handle, p []byte, write bool) (int, error) {
 	if write {
 		op = "write"
 	}
-	switch err {
-	case nil:
+	switch {
+	case err == nil:
 		if write {
 			return int(n), nil
 		}
 		return copy(p, buf[:n]), nil
-	case windows.ERROR_OPERATION_ABORTED:
+	case err == windows.ERROR_OPERATION_ABORTED:
 		return 0, nil
-	case windows.ERROR_BROKEN_PIPE:
-		if !write {
-			return 0, io.EOF
-		}
+	case !write && outputEnded(err):
+		return 0, io.EOF
 	}
 	return 0, &os.PathError{Op: op, Path: "conpty", Err: err}
 }

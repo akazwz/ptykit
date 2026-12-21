@@ -26,6 +26,13 @@ func heldPair(t *testing.T, c Command) (*Process, *Master) {
 	return p, dupMaster(t, p)
 }
 
+// endlessWriter is a program that writes until it is killed. A shell, not
+// the helper: macOS holds such a program in exit while its output waits to
+// be read, but lets a Go program go.
+func endlessWriter(t *testing.T) Command {
+	return sh(t, "while :; do echo 0123456789abcdefghijklmnopqrstuvwxyz; done")
+}
+
 func dupMaster(t *testing.T, p *Process) *Master {
 	t.Helper()
 	var fd int

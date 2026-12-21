@@ -434,6 +434,32 @@ func TestCloseAfterExitUnreadOutput(t *testing.T) {
 	})
 }
 
+// A Process closes as a Terminal does while a Master holds the terminal
+// without reading it: the program ends, and the output nobody read is thrown
+// away rather than waited for. The Master then reads the end.
+func TestCloseUnreadOutputWithAMasterOpen(t *testing.T) {
+	p, m := heldPair(t, endlessWriter(t))
+	time.Sleep(300 * time.Millisecond) // let it fill every buffer
+	start := time.Now()
+	within(t, 10*time.Second, "Close", func() {
+		if err := p.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("Close took %v", d)
+	}
+	select {
+	case <-p.Done():
+	default:
+		t.Error("the program is still running after Close")
+	}
+	m.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if out, err := io.ReadAll(m); err != nil || len(out) > 0 {
+		t.Errorf("the Master read %d bytes after Close, then %v; want io.EOF at once", len(out), err)
+	}
+}
+
 func TestUseAfterClose(t *testing.T) {
 	term := mustStart(t, helperCommand(t, "sleep"))
 	if err := term.Close(); err != nil {

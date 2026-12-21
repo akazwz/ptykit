@@ -17,7 +17,9 @@ Go 写的 PTY 基础库，供上层会话库和 Host 使用。
 - OpenConsole 的架构必须和机器一致，不是和进程一致，所以 amd64 产物要同时带 arm64 的那份。`conpty.dll` 找不到它时会悄悄改用系统的，因此两个文件校验后要一直锁住。
 - 进程树：macOS、Linux 杀掉会话里的所有进程（shell 的每个任务各有进程组，只杀一个组不够）；Linux 另支持 cgroup；Windows 用 Job Object。自己调用 setsid 脱离会话的进程，没有 cgroup 时杀不到。
 - macOS、Linux 上，程序退出后先保持僵尸状态，`Close` 时才回收，防止会话号被别的进程复用而误杀。
-- macOS 上输出没读完时，程序可能卡在退出；打开 `/dev/ptmx` 可能返回内核内部错误码 `EREDRIVEOPEN`，要重试。
+- macOS 上输出没读完时，程序可能卡在退出：会话首进程退出时，内核要等终端里的输出被读走，只要还有 master 开着就一直等。
+- 别的进程开着 `Master` 时，`Process` 关掉自己那份不是最后一次关闭，终端不会因此挂断，所以 `Process.Close` 不靠关闭来结束：macOS、Linux 上每轮杀进程之后清空终端的队列（`TIOCFLUSH`、`TCFLSH`），否则 macOS 上程序卡在退出；Windows 上断开两根管道（`DisconnectNamedPipe`），否则控制台宿主一直等着写。没人读的输出因此在三个平台上都丢弃，那个 `Master` 随后读到 EOF。
+- macOS 上打开 `/dev/ptmx` 可能返回内核内部错误码 `EREDRIVEOPEN`，要重试。
 
 ## 验证
 

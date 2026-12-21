@@ -193,5 +193,8 @@ func (c *cgroup) close() {
 	}
 }
 
+// flushQueues throws away a terminal's queued input and output.
+func flushQueues(fd int) { unix.IoctlSetInt(fd, unix.TCFLSH, unix.TCIOFLUSH) }
+
 // getTermios is the ioctl that reads a terminal's termios.
 const getTermios = unix.TCGETS

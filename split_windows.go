@@ -20,6 +20,8 @@ import (
 // pipe; once that is full the console host waits to write, and the program
 // for it. A program that exits while none reads keeps its last output: the
 // host exits once it has written it, and the pipe ends (EOF) after it.
+// Close, which kills the program, throws that output away instead: it
+// disconnects the pipes.
 type held struct {
 	con *console
 
@@ -83,6 +85,13 @@ func (h *held) close() error {
 			out, in := con.out, con.in
 			con.out, con.in = 0, 0
 			h.mu.Unlock()
+			// A Master elsewhere keeps the pipes open, so closing ours
+			// does not end them: the console host would wait to write
+			// for as long as that Master does not read. Disconnecting
+			// throws away what nobody has read and fails the host's
+			// reads and writes at once.
+			windows.DisconnectNamedPipe(out)
+			windows.DisconnectNamedPipe(in)
 			return errors.Join(windows.CloseHandle(out), windows.CloseHandle(in))
 		}
 		closeConsole := func() {

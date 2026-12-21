@@ -60,7 +60,9 @@ func (p *Process) Resize(s Size) error { return p.impl.resize(s) }
 func (p *Process) Control(f func(master uintptr)) error { return p.impl.control(f) }
 
 // Close kills the process tree and closes the terminal. Output that no
-// Master has read is discarded. Calls after the first return the same result.
+// Master has read is discarded, also while a Master elsewhere holds the
+// terminal: that Master then reads io.EOF. Calls after the first return the
+// same result.
 func (p *Process) Close() error { return p.impl.close() }
 
 // Master reads and writes a terminal held by a Process, possibly in another

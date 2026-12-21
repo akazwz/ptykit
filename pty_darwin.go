@@ -110,5 +110,10 @@ func (*cgroup) apply(*syscall.SysProcAttr) {}
 func (*cgroup) kill() (int, error)         { return 0, nil }
 func (*cgroup) close()                     {}
 
+// flushQueues throws away a terminal's queued input and output (TIOCFLUSH
+// of 0 flushes both). It fails only if the slave was never opened, when
+// there is nothing to flush.
+func flushQueues(fd int) { unix.IoctlSetPointerInt(fd, unix.TIOCFLUSH, 0) }
+
 // getTermios is the ioctl that reads a terminal's termios.
 const getTermios = unix.TIOCGETA
